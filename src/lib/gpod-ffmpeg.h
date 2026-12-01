@@ -123,7 +123,7 @@ struct gpod_ff_media_info
     bool  has_video; // is video file
     bool  has_audio; // is audio file
     bool  supported_ipod_fmt;  // mp3, m4a, mp4/m4v
-    bool  native_flac;  // input: treat flac as iPod supported (no xcode), for fw with flac support
+    bool  native_flac;  // input: treat flac, ogg vorbis and ogg opus as iPod supported (no xcode), for fw that plays them
     bool  xcode_lossless;  // input: treat lossless (alac, native flac) as unsupported so it is transcoded
     uint32_t  max_lossless_bits;  // input: lossless (alac, native flac) above this bit depth is transcoded, 0 = no cap
 

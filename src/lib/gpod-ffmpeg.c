@@ -872,7 +872,16 @@ int  gpod_ff_scan(struct gpod_ff_media_info *info_, const char *file_, Itdb_Ipod
             case AV_CODEC_ID_APE:
                 break;
 
+            /* Ogg Vorbis and Ogg Opus: as flac above, only on iPod fw that
+             * plays them (the native formats opt-in); the stream must be in
+             * an Ogg file, which is what such fw reads
+             */
             case AV_CODEC_ID_VORBIS:
+            case AV_CODEC_ID_OPUS:
+                info_->supported_ipod_fmt = (info_->native_flac &&
+                                             strcmp(ctx->iformat->name, "ogg") == 0 &&
+                                             info_->audio.samplerate <= GPOD_MAX_SAMPLERATE &&
+                                             info_->audio.channels   <= 2);
 
                 extra_md_map = md_map_vorbis;
                 break;

@@ -813,7 +813,8 @@ void  _usage(const char* argv0_)
 	     "    -q  --encoder-quality          <0-9>                    VBR level (ffmpeg -q:a 0-9)\n"
 	     "                                   <128,160,192,256,320>    CBR 128..320k (not applicable for alac)\n"
 	     "    -d  --encoder-metadata-sync    <Y|N>                    sync metadata - default: Y\n"
-	     "    -L  --native-flac                                       copy flac as is without xcode (like alac), for iPod fw with flac support\n"
+	     "    -L  --native-formats                                    copy flac, ogg vorbis and ogg opus as is without xcode (like alac), for iPod fw\n"
+	     "                                                            that plays them (--native-flac is the same)\n"
 	     "    -X  --transcode-lossless                                transcode iPod supported lossless (alac, -L flac) with the encoder too\n"
 	     "\n"
 	     "  Playlist\n"
@@ -856,6 +857,7 @@ int main (int argc, char *argv[])
 	{"disable-encoder-fallback", 	0, 0, 'E' },
 	{"encoder-quality", 		1, 0, 'q' },
 	{"encoder-metadata-sync", 	2, 0, 'd' },
+	{"native-formats", 		0, 0, 'L' },
 	{"native-flac", 		0, 0, 'L' },
 	{"transcode-lossless", 		0, 0, 'X' },
 
