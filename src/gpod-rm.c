@@ -38,6 +38,8 @@
 #include <gpod/itdb.h>
 
 #include "lib/gpod-utils.h"
+#include "lib/gpod-waveform.h"
+#include "lib/gpod-wavedb.h"
 
 int gpod_signal = 0;
 bool gpod_stop = false;
@@ -110,6 +112,9 @@ static bool  _remove_confirm(bool interactv_, const char* fmt_, ...)
 
 }
 
+// the iPod's WaveformDB, if it has one: removed tracks' entries go
+static struct gpod_wavedb*  wavedb = NULL;
+
 static void  _remove_track(bool interactv_, Itdb_iTunesDB* itdb_, Itdb_Track* track_, uint64_t* removed_, size_t* bytes_, const unsigned current_, const unsigned N_)
 {
     struct tm  tm;
@@ -137,6 +142,9 @@ static void  _remove_track(bool interactv_, Itdb_iTunesDB* itdb_, Itdb_Track* tr
     sprintf(path, "%s/%s", itdb_get_mountpoint(track_->itdb), track_->ipod_path);
     g_unlink(path);
     *bytes_ += track_->size;
+    if (wavedb) {
+        gpod_wavedb_drop(wavedb, track_->dbid);
+    }
 
     if (itdb_track_has_thumbnails(track_)) {
         itdb_track_remove_thumbnails(track_);
@@ -321,6 +329,10 @@ main (int argc, char *argv[])
         return -1;
     }
 
+    if (gpod_wavedb_exists(opts.itdb_path)) {
+        wavedb = gpod_wavedb_open(opts.itdb_path, NULL);
+    }
+
     struct {
 	uint32_t  music;
 	uint32_t  video;
@@ -466,6 +478,14 @@ main (int argc, char *argv[])
              g_error_free (error);
              ret = 1;
         }
+        else if (wavedb) {
+            // only once the tracks are out of the iTunesDB
+            char*  err = NULL;
+            if (gpod_wavedb_commit(wavedb, false, &err)) {
+                g_printerr("failed to write the WaveformDB - %s\n", err);
+            }
+            g_free(err);
+        }
     }
 
     char  stats_size[128] = { 0 };
@@ -478,6 +498,7 @@ main (int argc, char *argv[])
 
 
 cleanup:
+    gpod_wavedb_close(wavedb);
     itdb_device_free(itdev);
     itdb_free (itdb);
 

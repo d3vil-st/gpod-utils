@@ -222,6 +222,12 @@ int  gpod_ff_audio_hash(char** hash_, const char* file_, char** err_);
 
 void  gpod_ff_init();
 
+/* A seek bar waveform (NTWV v1 bytes, g_free them) from the file's audio:
+ * momentary loudness reduced to bars (gpod-waveform.h).
+ * < 0 on error, with *err_ set (g_free it).
+ */
+int  gpod_ff_waveform(const char* path_, guint8** wave_, size_t* size_, char** err_);
+
 #ifdef __cplusplus
 }
 #endif
