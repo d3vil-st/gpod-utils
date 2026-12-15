@@ -29,12 +29,16 @@
 
 #include <stdlib.h>
 
+/* 0 when the file can't be hashed: 0 is "no checksum" and never matches,
+ * where an error code stored as the checksum made two unreadable files
+ * duplicates of each other
+ */
 guint  gpod_hash_file(const char* path_)
 {
     char*  err = NULL;
     char*  streamhash = NULL;
-    guint  ret;
-    if ((ret = gpod_ff_audio_hash(&streamhash, path_, &err)) == 0) {
+    guint  ret = 0;
+    if (gpod_ff_audio_hash(&streamhash, path_, &err) == 0 && streamhash) {
 	ret = gpod_djbhash(streamhash);
     }
     free(streamhash);
@@ -51,6 +55,9 @@ void   gpod_store_cksum(Itdb_Track* track_, const char* file_)
 bool  gpod_track_fs_hash_contains(const struct gpod_track_fs_hash* htbl_, const Itdb_Track* track_, const char* path_)
 {
     const guint  hash = track_->itdb ? gpod_hash(track_) : gpod_hash_file(path_);
+    if (hash == 0) {
+	return false;  // not hashed: matches nothing
+    }
 
     GSList*  what = g_hash_table_lookup(htbl_->tbl, &hash);
 
