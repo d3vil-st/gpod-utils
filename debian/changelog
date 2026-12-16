@@ -1,3 +1,17 @@
+gpod-utils (1.7.1) UNRELEASED; urgency=medium
+
+  * WaveformDB v2: the seek bar waveforms are one file,
+    iPod_Control/Waveforms/WaveformDB (a header, an index by iTunesDB dbid
+    and the packed NTWV records), instead of the index plus data files.
+  * Waveforms for music tracks only: gpod-cp -G skips the others,
+    gpod-verify -G and -d drop their entries, -w flags them.
+  * A v1 WaveformDB counts as empty and is dropped, its data files deleted,
+    at the next write.
+  * make check: tests for the WaveformDB writer and reader and for the
+    tools that keep it.
+
+ -- Ilya Kargapolov <d3vil.st@gmail.com>  Wed, 16 Dec 2026 02:36:18 +0100
+
 gpod-utils (1.7.0) UNRELEASED; urgency=medium
 
   * gpod-cp -G / gpod-verify -G: seek bar waveforms for iPod firmware that
