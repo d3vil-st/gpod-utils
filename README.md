@@ -243,6 +243,8 @@ processing 4 tracks over 8 threads
 sync'ing iPod ... 
 iPod total tracks=29  2/4 items (3.44M)  music=2 video=0 other=0  in 0.572 secs (ttl xcode 0.355 secs)
 ```
+From the 5th track done, each line ends with an estimate of the time left for the rest, eg `, ETA 12m30s`, from the time the tracks done so far took (`gpod-extract`'s lines, and `gpod-verify`'s progress lines, too).
+
 The `DUPL` hashcode shows the audio stream of the file identified as duplicate - this integer value can be used to identify (via `gpod-ls`) on the track already on the `iPod` device; this hashcode especially useful as its generated on the audio stream which is independant of the metadata tags.
 
 The quality of automatic audio conversions can be controlled by `-q` with values 0 (best) ..9 for VBR and 96,128,192,256,320 for CBR.  The default conversion is to high quality vbr `aac` (equivalent to `ffmpeg -c:a libfdk_aac -vbr 5`) but conversions to `mp3` and `alac` is also available via `-e` flag.  Note that the default `aac` conversion is dependant on `ffmpeg` supporting `libfdk_aac`; when it is not available `gpod-cp` falls back to `ffmpeg`'s native `aac` encoder at CBR 256k (`-e aac-ffmpeg`), then to `mp3` (equivalent to `ffmpeg -c:a libmp3lame -vbr 1`) if neither is available.  `-E` disables the fallback: tracks that need transcoding then fail rather than being encoded with a different codec.  Older `ffmpeg` releases' native `aac` encoder produced files older `iPod`s played with glitches/artifacts; the rewritten encoder in `ffmpeg` 9.1 (NMR coder) is on par with `libfdk_aac` and is what the release packages are built with.
@@ -441,12 +443,14 @@ ADD   [  1]  /iPod_Control/Music/F00/foo.mp3 -> { title='Sine' artist='ffmpeg' a
 sync'ing iPod ...
 iPod total tracks=4  orphaned 0 removed 1 added 1 items
 ```
-`-G`/`--waveforms-generate` only looks after the waveforms of the tracks already on the `iPod`, in its `WaveformDB`: it drops those of tracks no longer in the `iTunesDB` or that aren't music, makes again those that aren't valid, and makes one, as `gpod-cp -G` does, for each music track that has none, reading the track's file on the `iPod` (`-T` threads).  It doesn't check or hash the tracks and doesn't write the `iTunesDB`, and can't be combined with `-a`/`-d`/`-c`/`-C`.  `-d` drops the waveforms of tracks no longer in the `iTunesDB` (or not music) too.  `-w`/`--waveforms-list` lists the `WaveformDB`, an entry a line (dbid, the record's offset and size, its state, bars, height, duration, the track's file), and checks each entry, writing nothing: `INVALID` for a broken record, a duration off the track's, or a track that isn't music, `ORPHAN` for a dbid no longer in the `iTunesDB`.
+`-G`/`--waveforms-generate` only looks after the waveforms of the tracks already on the `iPod`, in its `WaveformDB`: it drops those of tracks no longer in the `iTunesDB` or that aren't music, makes again those that aren't valid, and makes one, as `gpod-cp -G` does, for each music track that has none, reading the track's file on the `iPod` (`-T` threads, 4 by default, at most twice the CPUs).  It doesn't check or hash the tracks and doesn't write the `iTunesDB`, and can't be combined with `-a`/`-d`/`-c`/`-C`.  `-d` drops the waveforms of tracks no longer in the `iTunesDB` (or not music) too.  `-w`/`--waveforms-list` lists the `WaveformDB`, an entry a line (dbid, the record's offset and size, its state, bars, height, duration, the track's file), and checks each entry, writing nothing: `INVALID` for a broken record, a duration off the track's, or a track that isn't music, `ORPHAN` for a dbid no longer in the `iTunesDB`.
+
+`-G`, and `-c`/`-C` making the tracks' checksums (kept in the `iTunesDB`), save as they go: every `-n` tracks done (default 100) the whole `WaveformDB`, or the `iTunesDB`, is written, and again at the end.  Ctrl-C finishes the tracks in hand and saves all that was done (a second Ctrl-C quits at once); a run killed or cut off loses fewer than `-n` tracks.  Run again, `-G` and `-c` only do the tracks still without a waveform or a checksum.
 ```shell
 $ gpod-verify -M /run/media/ray/IPOD -G
 waveform: deleted dbid 0x8ea23e07b9c0a82d
-waveforms: generating 4751
-waveforms: generated 100 / 4751
+waveforms: generating 4751 over 4 threads
+waveforms: generated 100 / 4751, ETA 21m40s, saved
 ...
 waveforms: 4763 written, 0 unchanged, 0 skipped, 1 deleted
 $ gpod-verify -M /run/media/ray/IPOD -w

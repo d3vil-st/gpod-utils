@@ -73,6 +73,8 @@ int  gpod_hash_digest_file(struct gpod_hash_digest* res_, const char* track_);
 // util to generatu:e!
 // a hash of track and add to structure
 void   gpod_store_cksum(Itdb_Track* track_, const char* file_);
+// store a cksum made from the file with gpod_hash_file(), eg away from the track
+void   gpod_set_cksum(Itdb_Track* track_, guint cksum_);
 guint  gpod_saved_cksum(const Itdb_Track* track_);
 
 
@@ -100,7 +102,16 @@ void  gpod_playlist_recent(unsigned* playlists_, unsigned* tracks_,
 // re-evaluate smart playlist members against library; returns no. playlists changed
 unsigned  gpod_spl_refresh(Itdb_iTunesDB* itdb_);
 
-void  gpod_duration(char duration_[32], guint then_, guint now_);
+// now_ - then_, both in µs as from g_get_monotonic_time()
+void  gpod_duration(char duration_[32], gint64 then_, gint64 now_);
+
+/* For a progress line, a pass of total_ items started at start_ (µs, as from
+ * g_get_monotonic_time()) with done_ of them done: ", ETA 12m30s" (or 1h05m,
+ * 45s) from the time those took, or "" before GPOD_ETA_MIN_DONE are done or
+ * once none is left.  Returns eta_.
+ */
+#define GPOD_ETA_MIN_DONE  5
+char*  gpod_eta(char eta_[32], gint64 start_, guint done_, guint total_);
 
 // raspberry pi buster ships 2.58
 #ifndef GLIB_VERSION_2_60

@@ -49,7 +49,7 @@ guint  gpod_hash_file(const char* path_)
 
 void   gpod_store_cksum(Itdb_Track* track_, const char* file_)
 {
-    track_->unk196 = gpod_hash_file(file_);
+    gpod_set_cksum(track_, gpod_hash_file(file_));
 }
 
 bool  gpod_track_fs_hash_contains(const struct gpod_track_fs_hash* htbl_, const Itdb_Track* track_, const char* path_)

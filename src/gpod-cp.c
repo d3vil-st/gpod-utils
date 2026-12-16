@@ -107,7 +107,7 @@ struct {
     uint32_t  video;
     uint32_t  other;
     size_t    bytes;
-    guint     xcode_time;
+    gint64    xcode_time;  // µs, of all the threads
 
     unsigned  recent_playlists;
     unsigned  recent_tracks;
@@ -137,6 +137,11 @@ struct gpod_cp_log_ctx {
     const char* path;
 };
 
+// the copy pass, for the ETA: when it started, how many tracks are done
+static gint64  cp_start = 0;
+static gint  cp_done = 0;
+
+// a track's line, once it is done (one a track), with the pass's ETA
 static void  gpod_cp_log(const struct gpod_cp_log_ctx* ctx_, const char* fmt_, ...)
 {
     char*  tmp = NULL;
@@ -146,7 +151,15 @@ static void  gpod_cp_log(const struct gpod_cp_log_ctx* ctx_, const char* fmt_, .
     g_vasprintf(&tmp, fmt_, args);
     va_end(args);
 
-    g_print("[%3u/%u]  %s -> %s", ctx_->requested, ctx_->N, ctx_->path, tmp);
+    const size_t  n = strlen(tmp);
+    const bool  nl = n && tmp[n-1] == '\n';
+    if (nl) {
+        tmp[n-1] = '\0';
+    }
+    char  eta[32];
+    gpod_eta(eta, cp_start, (guint)g_atomic_int_add(&cp_done, 1) + 1, ctx_->N);
+
+    g_print("[%3u/%u]  %s -> %s%s%s", ctx_->requested, ctx_->N, ctx_->path, tmp, eta, nl ? "\n" : "");
     g_free(tmp);
 }
 
@@ -450,7 +463,7 @@ static bool  _wave_generate_needed(const struct gpod_track_fs_hash* tfsh_, const
 
 static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
                           Itdb_iTunesDB* itdb, Itdb_Playlist* mpl_, Itdb_Track** track_, const char* mountpoint, uint32_t* added_, uint32_t* dupl_,
-                          struct gpod_ff_transcode_ctx* xfrm_, const guint xcodetime_, const char* path_,
+                          struct gpod_ff_transcode_ctx* xfrm_, const gint64 xcodetime_, const char* path_,
                           GSList** pending_,
                           struct gpod_track_fs_hash*  tfsh_,
                           Itdb_Playlist**  recentpl_,
@@ -706,7 +719,7 @@ void gpod_cp_thread(gpointer args_, gpointer pool_args_)
     };
     struct timeval  tv = { 0 };
     uint64_t  uuid = -1;
-    guint  then, now;
+    gint64  then, now;
 
     if (gpod_stop) {
         goto thread_cleanup;
@@ -767,7 +780,7 @@ void gpod_cp_thread(gpointer args_, gpointer pool_args_)
         g_mutex_lock(&pargs->cp_lck);
         if (gpod_cp_track(&lctx,
                           pargs->itdb, pargs->mpl, &track, pargs->mountpoint, pargs->added, pargs->dupl,
-                          &xfrm, then-now, args->path, pargs->pending, pargs->tfsh, &pargs->recentpl,
+                          &xfrm, now-then, args->path, pargs->pending, pargs->tfsh, &pargs->recentpl,
                           pargs->tracks, pargs->replaced, &wave,
                           &error) < 0) {
             ++(pargs->fatal);
@@ -1407,7 +1420,7 @@ int main (int argc, char *argv[])
 	}
     }
 
-    guint  then = g_get_monotonic_time();
+    gint64  then = g_get_monotonic_time();
 
     struct gpod_track_fs_hash  tfsh = { 0 };
     if (opts.cksum && (support & (SUPPORT_DEVICE|SUPPORT_FORCED) )) {
@@ -1434,6 +1447,7 @@ int main (int argc, char *argv[])
 	g_print("processing %u tracks over %u threads\n", N, opts.max_threads);
 
 	then = g_get_monotonic_time();
+	cp_start = then;
 	GSList*  p = files;
 	while (p && !gpod_stop && (support & (SUPPORT_DEVICE|SUPPORT_FORCED)) )
 	{
@@ -1516,7 +1530,7 @@ int main (int argc, char *argv[])
     char duration[32] = { 0 };
     gpod_duration(duration, then, g_get_monotonic_time());
     char xcode_duration[32] = { 0 };
-    gpod_duration(xcode_duration, stats.xcode_time, 0);
+    gpod_duration(xcode_duration, 0, stats.xcode_time);
 
     char  userterm[128] = { 0 };
     if (gpod_stop) {

@@ -304,6 +304,11 @@ guint  gpod_saved_cksum(const Itdb_Track* track_)
     return track_->unk196;
 }
 
+void  gpod_set_cksum(Itdb_Track* track_, guint cksum_)
+{
+    track_->unk196 = cksum_;
+}
+
 static guint  _track_mkhash(Itdb_Track* track_)
 {
     const guint  hash = gpod_saved_cksum(track_) ? gpod_saved_cksum(track_) : gpod_hash(track_);
@@ -1072,28 +1077,51 @@ unsigned  gpod_spl_refresh(Itdb_iTunesDB* itdb_)
 }
 
 
-void  gpod_duration(char duration_[32], guint then_, guint now_)
+void  gpod_duration(char duration_[32], gint64 then_, gint64 now_)
 {
-    const unsigned  sec = (now_-then_)/1000000;
-    unsigned  h, m, s;
-    h = (sec/3600);
-    m = (sec -(3600*h))/60;
-    s = (sec -(3600*h)-(m*60));
+    const gint64  us = now_ - then_;
+    const guint64  sec = us > 0 ? us/1000000 : 0;
+    const unsigned  h = sec/3600;
+    const unsigned  m = (sec/60)%60;
+    const unsigned  s = sec%60;
     if (sec < 60) {
-        sprintf(duration_, "%.3f secs", (now_-then_)/1000000.0);
+        sprintf(duration_, "%.3f secs", us/1000000.0);
     }
     else
     {
         if (sec < 3600) {
-            sprintf(duration_, "%02d:%02d mins:secs", m,s);
+            sprintf(duration_, "%02u:%02u mins:secs", m,s);
         }
         else {
             if (sec < 3600*60) {
-                sprintf(duration_, "%02d:%02d:%02d", h,m,s);
+                sprintf(duration_, "%02u:%02u:%02u", h,m,s);
             }
             else {
                 strcpy(duration_, "inf");
             }
         }
     }
+}
+
+char*  gpod_eta(char eta_[32], gint64 start_, guint done_, guint total_)
+{
+    eta_[0] = '\0';
+    const gint64  elapsed = g_get_monotonic_time() - start_;
+    if (done_ < GPOD_ETA_MIN_DONE || done_ >= total_ || elapsed < 0) {
+        return eta_;
+    }
+
+    const guint64  sec = (guint64)((double)elapsed / done_ * (total_ - done_) / 1000000.0 + 0.5);
+    const unsigned  m = (sec/60)%60;
+    const unsigned  s = sec%60;
+    if (sec >= 3600) {
+        snprintf(eta_, 32, ", ETA %" G_GUINT64_FORMAT "h%02um", sec/3600, m);
+    }
+    else if (sec >= 60) {
+        snprintf(eta_, 32, ", ETA %um%02us", m, s);
+    }
+    else {
+        snprintf(eta_, 32, ", ETA %us", s);
+    }
+    return eta_;
 }

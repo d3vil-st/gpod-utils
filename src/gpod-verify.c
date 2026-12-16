@@ -27,6 +27,8 @@
 #include <limits.h>
 #include <ctype.h>
 #include <getopt.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -45,6 +47,53 @@
 #define GPOD_MODE_FS  1<<2
 #define GPOD_MODE_CKSUM  1<<3
 #define GPOD_MODE_CKSUM_REGEN  1<<4
+
+
+/* Ctrl-C (SIGINT, SIGTERM, SIGHUP) stops the run as gpod-cp's does: the tracks
+ * in hand are finished, the rest skipped, and what was done is saved.  A second
+ * one quits at once: what the saves so far wrote stays.
+ */
+int  gpod_signal = 0;
+static bool  gpod_stop = false;
+
+static void  _sighandler(const int sig_)
+{
+    static const char  msg[] = "\nstopping: finishing the tracks in hand, then saving (again to quit now)\n";
+    gpod_signal = sig_;
+    gpod_stop = true;
+    if (write(STDERR_FILENO, msg, sizeof(msg)-1) < 0) {
+	// nothing to do
+    }
+}
+
+static void  _signals_init()
+{
+    struct sigaction  act;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = _sighandler;
+    act.sa_flags = SA_RESETHAND;  // the second one quits
+
+    const int   sigs[] = { SIGINT, SIGTERM, SIGHUP, -1 };
+    sigemptyset(&act.sa_mask);
+    for (const int* p=sigs; *p != -1; ++p) {
+	sigaddset(&act.sa_mask, *p);
+    }
+    for (const int* p=sigs; *p != -1; ++p) {
+	sigaction(*p, &act, NULL);
+    }
+}
+
+static int  _itdb_save(Itdb_iTunesDB* itdb_)
+{
+    GError*  error = NULL;
+    itdb_write(itdb_, &error);
+    if (error) {
+	g_printerr("failed to write iPod database - %s\n", error->message ? error->message : "<unknown error>");
+	g_error_free(error);
+	return 1;
+    }
+    return 0;
+}
 
 
 static gint  _track_path_cmp(gconstpointer x_, gconstpointer y_)
@@ -93,15 +142,16 @@ struct Stats {
     size_t  rm_bytes;
     size_t  add_bytes;
     size_t  orphan_bytes;
-    guint   cksum_time;
+    gint64  cksum_time;  // µs, of all the threads
 } stats = { 0, 0, 0, 0, 0 };
 
 
-struct _cksum_args {
-    const char*  resolved_path;
-    Itdb_Track*  track;
-};
-
+/* -c/-C: the checksums live in the iTunesDB's tracks (gpod_saved_cksum()), so
+ * the iTunesDB is written every sync_limit of them, by the thread that makes
+ * that one, and at the end.  A file is hashed away from the lock; its track and
+ * the iTunesDB are only touched under it, so a write never meets a track half
+ * done.
+ */
 struct _cksum_pool_args {
     const char* mountpoint;
     Itdb_iTunesDB*  itdb;
@@ -111,6 +161,8 @@ struct _cksum_pool_args {
     struct Stats*  stats;
     uint32_t*  checksumed;
     guint  ttl;
+    gint64  start;   // of the pass, for the ETA
+    guint  unsaved;  // checksums the iTunesDB on the iPod doesn't have yet
     GMutex  lck;
 };
 
@@ -120,42 +172,51 @@ static void  _cksum_thread(gpointer args_, gpointer pool_args_)
     Itdb_Track*  track = args_;
     struct _cksum_pool_args*  pool_args = pool_args_;
 
-    char resolved_path[PATH_MAX] = { 0 };
-    sprintf(resolved_path, "%s%s", pool_args->mountpoint, track->ipod_path);
-
-    const guint  existing = gpod_saved_cksum(track);
-
-    const guint  then = g_get_monotonic_time();
-    gpod_store_cksum(track, resolved_path);
-    const guint  now = g_get_monotonic_time();
-    if (existing > 0 && existing != gpod_saved_cksum(track)) {
-	g_print("checksumed id=%5ld path=%s -> %lld (updating from %lld)\n", track->id, resolved_path, gpod_saved_cksum(track), existing);
+    if (gpod_stop) {
+	return;
     }
-    g_debug("checksumed %s -> %ld  %lld\n", resolved_path, track->id, gpod_saved_cksum(track));
+
+    g_mutex_lock(&pool_args->lck);
+    char*  ipod_path = g_strdup(track->ipod_path);
+    g_mutex_unlock(&pool_args->lck);
+    itdb_filename_ipod2fs(ipod_path);
+    char*  resolved_path = g_build_filename(pool_args->mountpoint, ipod_path, NULL);
+
+    const gint64  then = g_get_monotonic_time();
+    const guint  cksum = gpod_hash_file(resolved_path);
+    const gint64  now = g_get_monotonic_time();
 
     g_mutex_lock(&pool_args->lck);
     {
+	const guint  existing = gpod_saved_cksum(track);
+	if (existing > 0 && existing != cksum) {
+	    g_print("checksumed id=%5u path=%s -> %u (updating from %u)\n", track->id, resolved_path, cksum, existing);
+	}
+	g_debug("checksumed %s -> %u  %u\n", resolved_path, track->id, cksum);
+	gpod_set_cksum(track, cksum);
+
 	pool_args->stats->cksum_time += now - then;
+	++pool_args->unsaved;
 
-	if ((++*(pool_args->checksumed))%pool_args->sync_limit == 0) {
-	    GError *error = NULL;
-	    g_print("checksumed %d / %d (possible)\n", *(pool_args->checksumed), pool_args->ttl);
-	    itdb_write(pool_args->itdb, &error);
-
-	    if (error) {
-		g_printerr("failed to write iPod database - %s\n", error->message ? error->message : "<unknown error>");
-		g_error_free (error);
+	if (++*(pool_args->checksumed) % pool_args->sync_limit == 0 && *(pool_args->checksumed) < pool_args->ttl) {
+	    char  eta[32];
+	    g_print("checksumed %u / %u%s, saving\n", *(pool_args->checksumed), pool_args->ttl,
+		    gpod_eta(eta, pool_args->start, *(pool_args->checksumed), pool_args->ttl));
+	    if (_itdb_save(pool_args->itdb) == 0) {
+		pool_args->unsaved = 0;
 	    }
 	}
     }
     g_mutex_unlock(&pool_args->lck);
+
+    g_free(resolved_path);
+    g_free(ipod_path);
 }
 
-static void  _cksum_q(Itdb_Track* track_, GThreadPool* cksum_tp_, const unsigned mode_)
+// -c: those without a checksum (again after an interrupted run), -C: all
+static bool  _cksum_wanted(const Itdb_Track* track_, const unsigned mode_)
 {
-    if ( (mode_ & GPOD_MODE_CKSUM && gpod_saved_cksum(track_) == 0) || mode_ & GPOD_MODE_CKSUM_REGEN) {
-	g_thread_pool_push(cksum_tp_, (void*)track_, NULL);
-    }
+    return (mode_ & GPOD_MODE_CKSUM && gpod_saved_cksum(track_) == 0) || mode_ & GPOD_MODE_CKSUM_REGEN;
 }
 
 
@@ -183,14 +244,18 @@ static GHashTable*  _db_paths(Itdb_iTunesDB* itdb_)
 }
 
 /* The waveforms, in the iPod's WaveformDB (gpod-wavedb.h), keyed by dbid, for
- * music tracks only (gpod_wave_music()).  Never writes the iTunesDB.
+ * music tracks only (gpod_wave_music()).  Never writes the iTunesDB.  The
+ * WaveformDB is written every sync_limit tracks, by the thread that does that
+ * one, under the lock, and at the end.
  */
 struct _wave_gen_args {
     const char*  mountpoint;
     struct gpod_wave_stats*  stats;
     struct gpod_wavedb*  db;
+    unsigned short  sync_limit;
     guint  done;
     guint  ttl;
+    gint64  start;  // of the pass, for the ETA
     GMutex  lck;
 };
 
@@ -198,6 +263,10 @@ static void  _wave_gen_thread(gpointer track_, gpointer args_)
 {
     const Itdb_Track*  track = (const Itdb_Track*)track_;
     struct _wave_gen_args*  args = (struct _wave_gen_args*)args_;
+
+    if (gpod_stop) {
+	return;
+    }
 
     char*  ipod_path = g_strdup(track->ipod_path);
     itdb_filename_ipod2fs(ipod_path);
@@ -221,8 +290,16 @@ static void  _wave_gen_thread(gpointer track_, gpointer args_)
 	    ++args->stats->written;
 	}
     }
-    if (++args->done % 100 == 0 && args->done < args->ttl) {
-	g_print("waveforms: generated %u / %u\n", args->done, args->ttl);
+    if (++args->done % args->sync_limit == 0 && args->done < args->ttl) {
+	char*  cerr = NULL;
+	if (gpod_wavedb_commit(args->db, &cerr)) {
+	    g_print("waveforms: cannot write the WaveformDB: %s\n", cerr);  // tried again at the next save
+	}
+	else {
+	    char  eta[32];
+	    g_print("waveforms: generated %u / %u%s, saved\n", args->done, args->ttl, gpod_eta(eta, args->start, args->done, args->ttl));
+	}
+	g_free(cerr);
     }
     g_mutex_unlock(&args->lck);
 
@@ -255,11 +332,11 @@ static struct gpod_wavedb*  _wavedb_open(const char* mountpoint_, const char* th
 
 /* -G (generate_) or -d: drop the entries of tracks no longer in the iTunesDB
  * or that aren't music, and with generate_ make again the entries that aren't
- * valid and make the missing ones of music tracks from the files on the iPod.
- * Then the whole WaveformDB is written again, if anything changed.  0, or 1 if
- * it can't be written.
+ * valid and make the missing ones of music tracks from the files on the iPod,
+ * writing the whole WaveformDB every sync_limit_ of them.  Then it is written
+ * again, if anything changed.  0, or 1 if it can't be written.
  */
-static int  _wavedb_sync(Itdb_iTunesDB* itdb_, const char* mountpoint_, bool generate_, unsigned short threads_)
+static int  _wavedb_sync(Itdb_iTunesDB* itdb_, const char* mountpoint_, bool generate_, unsigned short threads_, unsigned short sync_limit_)
 {
     struct gpod_wave_stats  wstats = { 0 };
     struct gpod_wavedb*  db = _wavedb_open(mountpoint_, "starting a new WaveformDB");
@@ -312,15 +389,18 @@ static int  _wavedb_sync(Itdb_iTunesDB* itdb_, const char* mountpoint_, bool gen
 	    }
 	}
 
-	struct _wave_gen_args  args = { mountpoint_, &wstats, db, 0, g_slist_length(todo) };
+	struct _wave_gen_args  args = { mountpoint_, &wstats, db, sync_limit_, 0, g_slist_length(todo), g_get_monotonic_time() };
 	g_mutex_init(&args.lck);
-	if (todo) {
-	    g_print("waveforms: generating %u\n", args.ttl);
-	    GThreadPool*  tp = g_thread_pool_new(_wave_gen_thread, &args, threads_ ? threads_ : 1, TRUE, NULL);
+	if (todo && !gpod_stop) {
+	    g_print("waveforms: generating %u over %u threads\n", args.ttl, threads_);
+	    GThreadPool*  tp = g_thread_pool_new(_wave_gen_thread, &args, threads_, TRUE, NULL);
 	    for (GSList* i=todo; i; i=i->next) {
 		g_thread_pool_push(tp, i->data, NULL);
 	    }
 	    g_thread_pool_free(tp, FALSE, TRUE);
+	}
+	if (args.done < args.ttl) {
+	    g_print("waveforms: interrupted, %u of %u not generated (-G again makes them)\n", args.ttl - args.done, args.ttl);
 	}
 	g_mutex_clear(&args.lck);
 	g_slist_free(todo);
@@ -429,8 +509,12 @@ void  _usage(char* argv0_)
              "                               db entries with no files are removed\n"
 	     "    -c  --checksum-missing     generate missing cksums for all files on device\n"
 	     "    -C  --checksum-regen       regenerate cksums for all files on device\n"
-	     "    -T  --checksum-threads     max threads used for generating cksums\n"
-	     "    -n  --checksum-snyc  <n>   sync after N cksums\n"
+	     "    -T  --checksum-threads     threads making the cksums and the waveforms (-G),\n"
+	     "                               default: 4, at most twice the number of CPUs\n"
+	     "    -n  --checksum-sync  <n>   save every N tracks done, and at the end: the iTunesDB with\n"
+	     "                               the cksums (-c/-C), the WaveformDB (-G); default 100.  Ctrl-C\n"
+	     "                               saves all that was done; a run killed loses fewer than N tracks,\n"
+	     "                               and -c/-G run again do only the tracks still without one\n"
 	     "    -S  --sanitize             disable text sanitization; chars like ’ to '\n"
 	     "    -G  --waveforms-generate   only the seek bar waveforms, in the iPod's WaveformDB (iPod_Control/Waveforms/\n"
 	     "                               WaveformDB, v2): make them from the audio (its loudness) for music tracks\n"
@@ -460,6 +544,9 @@ int main (int argc, char *argv[])
 	bool  waveforms;
 	bool  waveforms_list;
     } opts = { NULL, 0, true, 4, 100, false, false };
+    // 4 by default: more readers seek a spinning iPod disk more
+    const long  cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    const unsigned short  max_threads = cpus > 0 ? (unsigned short)cpus*2 : 2;
 
 
     const struct option  long_opts[] = {
@@ -503,15 +590,26 @@ int main (int argc, char *argv[])
             case 'd':  opts.mode |= GPOD_MODE_DB;  break;
 	    case 'c':  opts.mode |= GPOD_MODE_CKSUM; break;
 	    case 'C':  opts.mode |= GPOD_MODE_CKSUM_REGEN; break;
-	    case 'n':  opts.sync_limit = atol(optarg); break;
+	    case 'n':
+	    {
+		const long  n = atol(optarg);
+		if (n < 1 || n > USHRT_MAX) {
+		    g_printerr("-n/--checksum-sync needs a number of tracks, 1 to %u\n", USHRT_MAX);
+		    return 2;
+		}
+		opts.sync_limit = (unsigned short)n;
+	    } break;
 	    case 'G':  opts.waveforms = true; break;
 	    case 'w':  opts.waveforms_list = true; break;
 	    case 'T':
 	    {
-		const unsigned short  t = opts.threads;
+		// as gpod-cp's: at most twice the CPUs
 		opts.threads = (unsigned short)atoi(optarg);
-		if (opts.threads > t) {
-		    opts.threads = t;
+		if (opts.threads > max_threads) {
+		    opts.threads = max_threads;
+		}
+		if (opts.threads < 1) {
+		    opts.threads = 1;
 		}
 	    } break;
 
@@ -548,6 +646,7 @@ int main (int argc, char *argv[])
     }
 
     gpod_setlocale();
+    _signals_init();
 
     if (g_file_test(opts.itdb_path, G_FILE_TEST_IS_DIR)) {
         itdb = itdb_parse (opts.itdb_path, &error);
@@ -591,7 +690,7 @@ int main (int argc, char *argv[])
 
     if (opts.waveforms || opts.waveforms_list) {
 	if (opts.waveforms) {
-	    ret = _wavedb_sync(itdb, mountpoint, true, opts.threads);
+	    ret = _wavedb_sync(itdb, mountpoint, true, opts.threads, opts.sync_limit);
 	}
 	else {
 	    _wavedb_list(itdb, mountpoint);
@@ -679,7 +778,7 @@ int main (int argc, char *argv[])
 	clean = NULL;
     }
 
-    for (GSList* i=files ; i!=NULL; i=i->next)
+    for (GSList* i=files ; i!=NULL && !gpod_stop; i=i->next)
     {
         const char*  resolved_path = i->data;
 
@@ -761,17 +860,37 @@ int main (int argc, char *argv[])
     // -d: the waveforms of tracks gone (or not music) go too, once the iTunesDB says so
     if ((opts.mode & GPOD_MODE_DB) && !(opts.mode & GPOD_MODE_FS) && ret == 0 &&
         gpod_wavedb_exists(mountpoint)) {
-	ret = _wavedb_sync(itdb, mountpoint, false, opts.threads);
+	ret = _wavedb_sync(itdb, mountpoint, false, opts.threads, opts.sync_limit);
     }
 
 
     // work on tracks that are now in master playlist in case of re-adds above
-    const guint  cksum_then = g_get_monotonic_time();
-    if ( supported && (opts.mode & GPOD_MODE_CKSUM | opts.mode & GPOD_MODE_CKSUM_REGEN) )
+    const gint64  cksum_then = g_get_monotonic_time();
+    if ( supported && (opts.mode & (GPOD_MODE_CKSUM | GPOD_MODE_CKSUM_REGEN)) && !gpod_stop )
     {
-	// reset everything
-	mpl = itdb_playlist_mpl(itdb);
-	GList*  i = mpl->members;
+	GSList*  todo = NULL;
+	if (argc == optind)
+	{
+	    for (GList* i=itdb_playlist_mpl(itdb)->members; i!=NULL; i=i->next) {
+		if (_cksum_wanted(i->data, opts.mode)) {
+		    todo = g_slist_prepend(todo, i->data);
+		}
+	    }
+	}
+	else
+	{
+	    GTree*  tree = itdb_track_id_tree_create(itdb);
+	    while (optind < argc)
+	    {
+		const unsigned  track_id = atol(argv[optind++]);
+		track = itdb_track_id_tree_by_id(tree, track_id);
+		if (track && _cksum_wanted(track, opts.mode)) {
+		    todo = g_slist_prepend(todo, track);
+		}
+	    }
+	    itdb_track_id_tree_destroy(tree);
+	}
+	todo = g_slist_reverse(todo);
 
 	struct _cksum_pool_args  pool_args = {
 	    .mountpoint = mountpoint,
@@ -779,49 +898,34 @@ int main (int argc, char *argv[])
 	    .sync_limit = opts.sync_limit,
 	    .stats = &stats,
 	    .checksumed = &checksumed,
-	    .ttl = -1
+	    .ttl = g_slist_length(todo),
+	    .start = g_get_monotonic_time(),
+	    .unsaved = 0
 	};
 	g_mutex_init(&pool_args.lck);
 
-	GThreadPool*  cksum_tp = g_thread_pool_new((GFunc)_cksum_thread, (void*)&pool_args, opts.threads, TRUE, NULL);
-
-	if (argc == optind)
-	{
-	    pool_args.ttl = g_list_length(i);
-	    for (; i!=NULL; i=i->next) {
-		_cksum_q(i->data, cksum_tp, opts.mode);
+	if (todo) {
+	    g_print("checksuming %u tracks over %u threads\n", pool_args.ttl, opts.threads);
+	    GThreadPool*  cksum_tp = g_thread_pool_new((GFunc)_cksum_thread, (void*)&pool_args, opts.threads, TRUE, NULL);
+	    for (GSList* i=todo; i!=NULL; i=i->next) {
+		g_thread_pool_push(cksum_tp, i->data, NULL);
 	    }
+	    g_thread_pool_free(cksum_tp, FALSE, TRUE);
 	}
-	else
-	{
-	    pool_args.ttl = argc - optind;
-	    GTree*  tree = itdb_track_id_tree_create(itdb);
-	    while (optind < argc)
-	    {
-		const unsigned  track_id = atol(argv[optind++]);
-		track = itdb_track_id_tree_by_id(tree, track_id);
-		if (track) {
-		    _cksum_q(track, cksum_tp, opts.mode);
-		}
-	    }
-	    itdb_track_id_tree_destroy(tree);
-	}
-
-	g_thread_pool_free(cksum_tp, FALSE, TRUE);
 	g_mutex_clear(&pool_args.lck);
+	g_slist_free(todo);
 
-	if (checksumed) {
+	if (checksumed < pool_args.ttl) {
+	    g_print("interrupted, %u of %u tracks not checksumed\n", pool_args.ttl - checksumed, pool_args.ttl);
+	}
+	if (pool_args.unsaved) {
 	    g_print("sync'ing iPod ...\n");
-	    itdb_write(itdb, &error);
-
-	    if (error) {
-		g_printerr("failed to write iPod database - %s\n", error->message ? error->message : "<unknown error>");
-		 g_error_free (error);
-		 ret = 1;
+	    if (_itdb_save(itdb)) {
+		ret = 1;
 	    }
 	}
     }
-    const guint  cksum_now = g_get_monotonic_time();
+    const gint64  cksum_now = g_get_monotonic_time();
 
 
     char  add_size[32] = { 0 };
@@ -838,7 +942,7 @@ int main (int argc, char *argv[])
     gpod_duration(cksum_elapsed, cksum_then, cksum_now);
 
 
-    g_print("iPod total tracks=%u  orphaned %u %s, removed %u %s, added %u %s, checksumed %u (total %s, elapsed %s)\n", g_list_length(itdb_playlist_mpl(itdb)->members), orphaned, orphan_size, removed, rm_size, added, add_size, checksumed, cksum_duration, cksum_elapsed);
+    g_print("iPod total tracks=%u  orphaned %u %s, removed %u %s, added %u %s, checksumed %u (total %s, elapsed %s)%s\n", g_list_length(itdb_playlist_mpl(itdb)->members), orphaned, orphan_size, removed, rm_size, added, add_size, checksumed, cksum_duration, cksum_elapsed, gpod_stop ? " -- interrupted" : "");
 
     if (itdev) {
         itdb_device_free(itdev);

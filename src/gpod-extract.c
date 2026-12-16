@@ -481,7 +481,7 @@ int main (int argc, char **argv)
     const unsigned  dest_avail = sizeof(dest_full) - strlen(dest_full);
 
     unsigned  i = 0;
-    const guint  then = g_get_monotonic_time();
+    const gint64  then = g_get_monotonic_time();
     for (it = mpl->members; it != NULL; it = it->next)
     {
 	++i;
@@ -518,7 +518,9 @@ int main (int argc, char **argv)
 	    }
 	    _output_name(dest, dest_avail, opts.ofmt, track);
 
-	    g_print("[%3u/%u]  id=%u %s -> %s\n", stats.ttl+1, N, track->id, track->ipod_path, dest_full);
+	    char  eta[32];
+	    g_print("[%3u/%u]  id=%u %s -> %s%s\n", stats.ttl+1, N, track->id, track->ipod_path, dest_full,
+		    gpod_eta(eta, then, stats.ttl + stats.failed, N));
 	    if (_extract(src, dest_full, opts.sync_meta ? track : NULL) < 0) {
 	        g_printerr("%s - FAILED\n", track->ipod_path);
 		g_unlink(dest_full);
@@ -537,31 +539,7 @@ int main (int argc, char **argv)
     }
 
     char duration[32] = { 0 };
-    {
-        const guint  now = g_get_monotonic_time();
-        const unsigned  sec = (now-then)/1000000;
-        unsigned  h, m, s;
-        h = (sec/3600);
-        m = (sec -(3600*h))/60;
-        s = (sec -(3600*h)-(m*60));
-        if (sec < 60) {
-            sprintf(duration, "%.3f secs", (now-then)/1000000.0);
-        }
-        else
-        {
-            if (sec < 3600) {
-                sprintf(duration, "%02d:%02d mins:secs", m,s);
-            }
-            else {
-                if (sec < 3600*60) {
-                    sprintf(duration, "%02d:%02d:%02d", h,m,s);
-                }
-                else {
-                    strcpy(duration, "inf");
-                }
-            }
-        }
-    }
+    gpod_duration(duration, then, g_get_monotonic_time());
 
     char  stats_size[128] = { 0 };
     if (stats.bytes) {

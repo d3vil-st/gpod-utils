@@ -3,7 +3,9 @@
 # WaveformDB v2 through the tools, on a fake iPod (gpod-cp -I) in a temporary
 # directory: gpod-cp -G (music only, never replacing, -r dropping the old
 # entry), gpod-verify -w/-G/-d, gpod-rm, and a file that isn't a v2 WaveformDB
-# counting as empty.
+# counting as empty.  Then gpod-verify -G and -c saving every -n tracks, a run
+# killed or stopped (SIGINT) keeping what was saved, and a rerun doing only the
+# rest.
 #
 # Needs the ffmpeg command (for test audio) and python3 (to read the files);
 # skipped without them.  Never touches a real iPod: every tool gets -M.
@@ -19,7 +21,9 @@ done
 
 M=$(mktemp -d "${TMPDIR:-/tmp}/test-wavedb-tools.XXXXXX") || exit 99
 A=$(mktemp -d "${TMPDIR:-/tmp}/test-wavedb-audio.XXXXXX") || exit 99
-trap 'rm -rf "$M" "$A"' EXIT
+M2=$(mktemp -d "${TMPDIR:-/tmp}/test-wavedb-resume.XXXXXX") || exit 99
+pid=
+trap '[ -n "$pid" ] && kill -9 $pid 2>/dev/null; rm -rf "$M" "$A" "$M2"' EXIT
 # a tool without -M would go here, not to a real iPod
 IPOD_MOUNT_POINT=$M/none
 export IPOD_MOUNT_POINT
@@ -35,9 +39,10 @@ expect() {
     if printf '%s\n' "$3" | grep -q -- "$2"; then ok "$1"; else fail "$1: no '$2' in:"; printf '%s\n' "$3" | sed 's/^/    /'; fi
 }
 
-# the WaveformDB, checked as the spec says; prints "<entries> <generation>"
+# the WaveformDB (of the iPod at $1, default $M), checked as the spec says;
+# prints "<entries> <generation>"
 wavedb() {
-    python3 -I - "$W/WaveformDB" <<'EOF'
+    python3 -I - "${1:-$M}/iPod_Control/Waveforms/WaveformDB" <<'EOF'
 import struct, sys
 b = open(sys.argv[1], 'rb').read()
 tag, hl, total, ver, n, es, gen, res = struct.unpack_from('<4s7I', b)
@@ -159,6 +164,137 @@ expect "gpod-verify -d: summary" "waveforms: 0 written, 0 unchanged, 0 skipped, 
 expect "gpod-verify -d: empty database, header alone" "^0 " "$(wavedb)"
 [ "$(wc -c < "$W/WaveformDB")" -eq 32 ] && ok "empty database is 32 bytes" || fail "empty database isn't 32 bytes"
 [ ! -e "$W/WaveformDB.tmp" ] && ok "no WaveformDB.tmp left" || fail "WaveformDB.tmp left"
+
+# 8. gpod-verify -G and -c save every -n tracks: killed, a run keeps what was
+# saved, stopped (SIGINT) it saves all it did, and a rerun does only the rest.
+# One track's file is a FIFO nobody writes: the thread on it waits in its open,
+# the other thread (-T 2) does the 7 other tracks, so the run is cut after them.
+for i in 1 2 3 4 5 6 7 8; do
+    tone "$A/r$i.mp3" $((300 + i * 70)) "R$i" 4
+done
+"$bin/gpod-cp" -M "$M2" -I "$A"/r?.mp3 >/dev/null 2>&1   # no -G: no waveforms
+held=$(ls "$M2"/iPod_Control/Music/*/* | head -n 1)
+[ -n "$held" ] || { fail "no track on the second iPod"; held=$M2/none; }
+
+fifo_on()  { mv "$held" "$A/held" && mkfifo "$held"; }
+fifo_off() { rm -f "$held"; mv "$A/held" "$held"; }
+# the thread waiting on the FIFO (if one still is) reads an empty file
+fifo_release() {
+    python3 -I -c 'import os, sys
+try: os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK))
+except OSError: pass' "$held"
+}
+# waitfor <seconds> <command...>: until the command succeeds; 1 if it never did
+waitfor() {
+    n=$(($1 * 10)); shift
+    until "$@" >/dev/null 2>&1; do
+        n=$((n - 1)); [ "$n" -gt 0 ] || return 1
+        sleep 0.1
+    done
+}
+# bg <output file> <options...>: gpod-verify on the second iPod in the
+# background, as $pid; finish waits for it (killing it after 30s), killed
+# kills it
+bg() { f=$1; shift; "$bin/gpod-verify" -M "$M2" "$@" >"$f" 2>&1 & pid=$!; }
+finish() {
+    ( sleep 30; kill -9 "$pid" ) >/dev/null 2>&1 &
+    wd=$!
+    wait "$pid" 2>/dev/null
+    kill "$wd" 2>/dev/null
+    pid=
+}
+killed() { kill -9 "$pid"; wait "$pid" 2>/dev/null; pid=; }
+
+# the iTunesDB's checksums (gpod_saved_cksum(): the mhit's u32 at 196):
+# "count" prints how many tracks have one, "zero" clears them all
+cksums() {
+    python3 -I - "$M2/iPod_Control/iTunes/iTunesDB" "$1" <<'EOF'
+import struct, sys
+p, what = sys.argv[1], sys.argv[2]
+b = bytearray(open(p, 'rb').read())
+n, i = 0, b.find(b'mhit')
+while i >= 0:
+    hl, = struct.unpack_from('<I', b, i + 4)
+    n += struct.unpack_from('<I', b, i + 196)[0] != 0
+    if what == 'zero':
+        struct.pack_into('<I', b, i + 196, 0)
+    i = b.find(b'mhit', i + hl)
+if what == 'zero':
+    open(p, 'wb').write(b)
+print(n)
+EOF
+}
+cksums_are() { [ "$(cksums count)" = "$1" ]; }
+
+out=$("$bin/gpod-verify" -M "$M2" -G -n 0 2>&1)
+[ $? -eq 2 ] && ok "gpod-verify -n 0: refused" || fail "gpod-verify -n 0 not refused: $out"
+
+# -G killed after the save at 6: those 6 kept, the rerun makes the 2 left
+fifo_on
+bg "$A/out" -G -n 3 -T 2
+waitfor 30 grep -q "generated 6 / 8.*, saved" "$A/out" || fail "gpod-verify -G -n 3: no save at 6"
+killed
+expect "gpod-verify -G -n 3: a save every 3, no ETA before 5 done" "waveforms: generated 3 / 8, saved" "$(cat "$A/out")"
+expect "gpod-verify -G -n 3: an ETA at 6" "waveforms: generated 6 / 8, ETA [0-9]*s, saved" "$(cat "$A/out")"
+expect "gpod-verify -G killed: the 6 saved kept" "^6 2$" "$(wavedb "$M2")"
+fifo_off
+out=$("$bin/gpod-verify" -M "$M2" -G -n 3 -T 2 2>&1)
+expect "gpod-verify -G after a kill: only the 2 left made" "waveforms: 2 written, 6 unchanged, 0 skipped, 0 deleted" "$out"
+expect "gpod-verify -G after a kill: 8 entries" "^8 3$" "$(wavedb "$M2")"
+
+# -G stopped after the 7 others: all 7 saved, the rerun makes the last
+rm -f "$M2/iPod_Control/Waveforms/WaveformDB"
+fifo_on
+bg "$A/out" -G -n 3 -T 2
+waitfor 30 grep -q "generated 6 / 8.*, saved" "$A/out" || fail "gpod-verify -G -n 3: no save at 6"
+sleep 1  # the 7th
+kill -INT "$pid"
+fifo_release
+finish
+out=$(cat "$A/out")
+expect "gpod-verify -G stopped: says so" "stopping: finishing the tracks in hand" "$out"
+expect "gpod-verify -G stopped: the FIFO skipped" "waveforms: 7 written, 0 unchanged, 1 skipped, 0 deleted" "$out"
+expect "gpod-verify -G stopped: the 7 saved" "^7 3$" "$(wavedb "$M2")"
+fifo_off
+out=$("$bin/gpod-verify" -M "$M2" -G -n 3 -T 2 2>&1)
+expect "gpod-verify -G after a stop: only the last made" "waveforms: 1 written, 7 unchanged, 0 skipped, 0 deleted" "$out"
+
+# -c killed after the iTunesDB write at 6: those 6 kept, the rerun does the 2 left
+cksums zero >/dev/null
+fifo_on
+bg "$A/out" -c -n 3 -T 2
+waitfor 30 cksums_are 6 || fail "gpod-verify -c -n 3: no iTunesDB with 6 checksums"
+killed
+expect "gpod-verify -c -n 3: a save every 3, no ETA before 5 done" "checksumed 3 / 8, saving" "$(cat "$A/out")"
+expect "gpod-verify -c -n 3: an ETA at 6" "checksumed 6 / 8, ETA [0-9]*s, saving" "$(cat "$A/out")"
+expect "gpod-verify -c killed: the 6 saved kept" "^6$" "$(cksums count)"
+fifo_off
+out=$("$bin/gpod-verify" -M "$M2" -c -n 3 -T 2 2>&1)
+expect "gpod-verify -c after a kill: only the 2 left" "checksuming 2 tracks over 2 threads" "$out"
+expect "gpod-verify -c after a kill: 2 done" "checksumed 2 (" "$out"
+expect "gpod-verify -c after a kill: 8 checksums" "^8$" "$(cksums count)"
+
+# -c stopped after the 7 others: all 7 written, the rerun does the last
+cksums zero >/dev/null
+fifo_on
+bg "$A/out" -c -n 3 -T 2
+waitfor 30 cksums_are 6 || fail "gpod-verify -c -n 3: no iTunesDB with 6 checksums"
+sleep 1  # the 7th
+kill -INT "$pid"
+fifo_release
+finish
+out=$(cat "$A/out")
+expect "gpod-verify -c stopped: the iTunesDB written" "sync'ing iPod" "$out"
+expect "gpod-verify -c stopped: says so" "checksumed 8 (.*) -- interrupted" "$out"
+expect "gpod-verify -c stopped: the 7 saved" "^7$" "$(cksums count)"
+fifo_off
+out=$("$bin/gpod-verify" -M "$M2" -c -n 3 -T 2 2>&1)
+expect "gpod-verify -c after a stop: only the last" "checksuming 1 tracks over 2 threads" "$out"
+expect "gpod-verify -c after a stop: 8 checksums" "^8$" "$(cksums count)"
+
+# the iTunesDB the saves wrote still has every track where it is
+out=$("$bin/gpod-verify" -M "$M2" 2>&1)
+expect "gpod-verify after the saves: all 8 tracks found" "total tracks=8  orphaned 0 .*removed 0 " "$out"
 
 [ "$fails" -eq 0 ] && echo "all passed" || echo "$fails failed"
 [ "$fails" -eq 0 ]
