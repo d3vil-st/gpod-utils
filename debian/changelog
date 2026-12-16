@@ -1,3 +1,26 @@
+gpod-utils (1.7.2) UNRELEASED; urgency=medium
+
+  * Graceful stop on SIGINT/SIGTERM/SIGHUP for gpod-cp, gpod-rm, gpod-tag,
+    gpod-playlist and gpod-verify: no new items are taken, those in hand
+    (worker threads included) finish, the iTunesDB and the WaveformDB are
+    written, and the run ends with a last line "stopped: interrupted by
+    signal, <done> of <total> done, saved" (or "save failed: <error>")
+    and exit status 130.  A second signal quits at once, deleting the
+    temporary files.  gpod-ls -Q and gpod-extract leave no partial file.
+  * Every tool and mode that writes refuses, before any work, an iPod
+    mounted read-only (exit status 1); a gpod-verify check alone still
+    runs, writing nothing.
+  * gpod-verify -G and -c/-C save every -n tracks (default 100) and at
+    the end; a run killed or stopped keeps what was saved, a rerun does
+    only the rest.  -T defaults to 4 threads, at most twice the CPUs.
+  * Progress lines (gpod-cp's per-track lines, gpod-extract's,
+    gpod-verify's) end with an ETA from the 5th track done.
+  * Elapsed and transcode times in microseconds as 64-bit (they wrapped).
+  * WaveformDB: v2 only; a file that isn't a valid v2 WaveformDB counts
+    as empty and is replaced at the next write.
+
+ -- Ilya Kargapolov <d3vil.st@gmail.com>  Wed, 16 Dec 2026 10:04:54 +0100
+
 gpod-utils (1.7.1) UNRELEASED; urgency=medium
 
   * WaveformDB v2: the seek bar waveforms are one file,
