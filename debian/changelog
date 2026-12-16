@@ -1,3 +1,18 @@
+gpod-utils (1.7.0) UNRELEASED; urgency=medium
+
+  * gpod-cp -G / gpod-verify -G: seek bar waveforms for iPod firmware that
+    draws one in Now Playing (bluewheel): EBU R128 momentary loudness of
+    each track reduced to 204 bars, kept in the iPod's WaveformDB
+    (iPod_Control/Waveforms, an index by iTunesDB dbid and packed data
+    files). gpod-verify -G fills in and repairs the waveforms of tracks
+    already on the iPod, -d drops orphaned ones, -w lists and checks them;
+    gpod-rm and gpod-cp -r drop the removed tracks' waveforms.
+  * gpod-cp -L also copies Ogg Vorbis and Ogg Opus as is.
+  * gpod_hash_file() returns 0 for a file it can't hash, so an unreadable
+    file is never taken for a duplicate of another.
+
+ -- Ilya Kargapolov <d3vil.st@gmail.com>  Wed, 16 Dec 2026 01:11:51 +0100
+
 gpod-utils (1.6.5) UNRELEASED; urgency=medium
 
   * gpod-cp -I: write the iPod's own model (from SysInfoExtended or an
