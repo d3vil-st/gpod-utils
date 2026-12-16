@@ -23,7 +23,7 @@ gpod_ls_SOURCES = gpod-ls.c
 gpod_ls_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS) $(JSONC_LIBS) $(SQLITE3_LIBS) $(FFMPEG_LIBS)
 
 gpod_rm_SOURCES = gpod-rm.c
-gpod_rm_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS) $(JSONC_LIBS) $(SQLITE3_LIBS) $(FFMPEG_LIBS)
+gpod_rm_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS) $(JSONC_LIBS) $(SQLITE3_LIBS) $(FFMPEG_LIBS) -lm
 
 gpod_tag_SOURCES = gpod-tag.c
 gpod_tag_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS)
@@ -39,7 +39,7 @@ gpod_hashsum_LDADD =  lib/libgpod-utils.a $(AM_LDFLAGS) $(GLIB_LIBS) $(GPOD_LIBS
 GPOD_OPT+=gpod-cp
 gpod_cp_CFLAGS = $(gpod_cp_CPPFLAGS) $(FFMPEG_CFLAGS) $(AM_CFLAGS)
 gpod_cp_SOURCES = gpod-cp.c
-gpod_cp_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS) $(FFMPEG_LIBS)
+gpod_cp_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS) $(FFMPEG_LIBS) -lm
 
 
 GPOD_OPT+=gpod-extract
@@ -50,7 +50,7 @@ gpod_extract_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS)
 GPOD_OPT+=gpod-verify
 gpod_verify_CFLAGS = $(FFMPEG_CFLAGS) $(AM_CFLAGS)
 gpod_verify_SOURCES = gpod-verify.c
-gpod_verify_LDADD =  lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS) $(FFMPEG_LIBS)
+gpod_verify_LDADD =  lib/libgpod-utils.a $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS) $(FFMPEG_LIBS) -lm
 
 
 test_ff_xcode_CFLAGS = $(FFMPEG_CFLAGS) $(AM_CFLAGS) -DGPOD_FF_STANDALONE

@@ -123,7 +123,7 @@ struct gpod_ff_media_info
     bool  has_video; // is video file
     bool  has_audio; // is audio file
     bool  supported_ipod_fmt;  // mp3, m4a, mp4/m4v
-    bool  native_flac;  // input: treat flac as iPod supported (no xcode), for fw with flac support
+    bool  native_flac;  // input: treat flac, ogg vorbis and ogg opus as iPod supported (no xcode), for fw that plays them
     bool  xcode_lossless;  // input: treat lossless (alac, native flac) as unsupported so it is transcoded
     uint32_t  max_lossless_bits;  // input: lossless (alac, native flac) above this bit depth is transcoded, 0 = no cap
 
@@ -221,6 +221,12 @@ int  gpod_ff_transcode(struct gpod_ff_media_info *info_, struct gpod_ff_transcod
 int  gpod_ff_audio_hash(char** hash_, const char* file_, char** err_);
 
 void  gpod_ff_init();
+
+/* A seek bar waveform (NTWV v1 bytes, g_free them) from the file's audio:
+ * momentary loudness reduced to bars (gpod-waveform.h).
+ * < 0 on error, with *err_ set (g_free it).
+ */
+int  gpod_ff_waveform(const char* path_, guint8** wave_, size_t* size_, char** err_);
 
 #ifdef __cplusplus
 }

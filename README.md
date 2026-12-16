@@ -267,9 +267,18 @@ make
 
 Transcodes preserve the source characteristics where the `iPod` allows: the input sample rate is kept for sources ≤48000 Hz (no forced resample), bit-depth is preserved for high resolution sources when the encoder supports it (eg 24-bit `flac` to `alac` stays 24-bit/s32p rather than degrading to 16-bit), and mono stays mono (no stereo upmix) with surround downmixed to stereo.  `iPod` audio only support up to 48000 and we perform automatic sample rate conversions when the source exceeds it; out-of-spec `alac` sources (eg 96kHz or surround) are transcoded to a supported rate/layout rather than copied verbatim.  Re-sampled audio files are not directly equivalent to `ffmpeg`, as verified by per-frame hash `ffmpeg -i foo.mp3 -f framehash foo.sha256` or file stream hash `ffmpeg -i foo.mp3 -c:a copy -bsf:a null -f hash -`, although the non sample rate conversions are equivalent.
 
-For `iPod` firmware with native `flac` playback, `-L`/`--native-flac` copies `flac` files as is without transcoding, the same as `alac`: sources within the `iPod` limits (≤48000 Hz, mono/stereo) are copied verbatim and out-of-spec sources are still transcoded via the selected encoder.  Stock Apple firmware cannot play `flac`, so this is off by default.
+For `iPod` firmware that plays more formats itself, `-L`/`--native-formats` (also `--native-flac`) copies `flac`, Ogg `vorbis` and Ogg `opus` files as is without transcoding, the same as `alac`: sources within the `iPod` limits (≤48000 Hz, mono/stereo; `vorbis`/`opus` in an Ogg file) are copied verbatim under their own names and out-of-spec sources are still transcoded via the selected encoder.  Stock Apple firmware plays none of these, so this is off by default.
 
-`-X`/`--transcode-lossless` also transcodes lossless sources the `iPod` could play as is (`alac`, and `flac` with `-L`) using the selected encoder, eg `gpod-cp -e aac-ffmpeg -q cbr256 -X` to fit a lossless library on the device as `aac`.  `mp3`/`aac` sources are always copied as is.  Ignored with `-e alac`.  `gpod-verify` always accepts `flac` files already on the `iPod`.
+`-X`/`--transcode-lossless` also transcodes lossless sources the `iPod` could play as is (`alac`, and `flac` with `-L`) using the selected encoder, eg `gpod-cp -e aac-ffmpeg -q cbr256 -X` to fit a lossless library on the device as `aac`.  `mp3`/`aac` sources are always copied as is.  Ignored with `-e alac`.  `gpod-verify` always accepts `flac`, Ogg `vorbis` and Ogg `opus` files already on the `iPod`.
+
+For `iPod` firmware that draws a waveform in the Now Playing seek bar, `-G`/`--waveforms-generate` makes one from each copied track's audio: its EBU R128 momentary loudness (a 400ms window every 100ms) reduced to 204 bars, one per pixel column of the `iPod classic`'s Now Playing bar, ±12px high, scaled to the loudest 14dB of the track.  The audio is decoded on the copy threads, about 0.5s for a 4 minute `mp3` or `aac`.
+
+The waveforms go into the `iPod`'s `WaveformDB`, packed like its artwork: `iPod_Control/Waveforms/WaveformDB`, an index of the tracks' `iTunesDB` ids, and `Wn.wvd` data files of fixed-size slots, each an `NTWV` version 1 record (`src/lib/gpod-wavedb.h`, `src/lib/gpod-waveform.h`): about 1MB for 5000 tracks, where a file per track would take a whole disk cluster each.  Writes are copy on write: new records go into free slots, then the index is replaced in one rename, after the `iTunesDB` write that commits the tracks.  A track already on the `iPod` (`DUPL`) gets a waveform only if it has none: one there is never replaced.  Problems never fail a track or change the exit status: each is a line of its own, then a summary:
+```
+waveform: skipped /music/foo.flac: cannot generate: Invalid data found when processing input
+waveforms: 48 written, 0 unchanged, 1 skipped, 0 deleted
+```
+`gpod-rm`, and `gpod-cp` replacing a track, drop the track's waveform with it.
 
 Embedded cover art (including `png`, converted to `jpeg`) is carried across: attached to the `iTunesDB` as thumbnails using device-specific resolution caps (320x320 for `iPod Classic`, 200x200 for `iPod Video`, 300x300 otherwise, only downscaling when the source exceeds the cap) and, for transcoded files, embedded into the output `.m4a` itself.
 
@@ -429,6 +438,19 @@ CLEAN [  1]  /iPod_Control/Music/F13/libgpod031826.mp3 -> { id=52 title='some ti
 ADD   [  1]  /iPod_Control/Music/F00/foo.mp3 -> { title='Sine' artist='ffmpeg' album='' }
 sync'ing iPod ...
 iPod total tracks=4  orphaned 0 removed 1 added 1 items
+```
+`-G`/`--waveforms-generate` only looks after the waveforms of the tracks already on the `iPod`, in its `WaveformDB`: it drops those of tracks no longer in the `iTunesDB`, makes again those that don't read back, and makes one, as `gpod-cp -G` does, for each track that has none, reading the track's file on the `iPod` (`-T` threads).  A data file more than a quarter free is repacked.  It doesn't check or hash the tracks and doesn't write the `iTunesDB`, and can't be combined with `-a`/`-d`/`-c`/`-C`.  `-d` drops the waveforms of tracks no longer in the `iTunesDB` too.  `-w`/`--waveforms-list` lists the `WaveformDB` and checks each entry, writing nothing.
+```shell
+$ gpod-verify -M /run/media/ray/IPOD -G
+waveform: deleted dbid 0x8ea23e07b9c0a82d
+waveforms: generating 4751
+waveforms: generated 100 / 4751
+...
+waveforms: 4763 written, 0 unchanged, 0 skipped, 1 deleted
+$ gpod-verify -M /run/media/ray/IPOD -w
+0x0753a47901101592  e83f9629  W1:1       ok      204x±12 6000ms  /iPod_Control/Music/F38/libgpod775985.mp3
+...
+waveforms: 4763 entries, 4763 ok, 0 invalid, 0 orphaned; 0 of 4763 tracks without one
 ```
 ## `gpod-hashsum`
 Generates the hashcode, based on the `ffmpeg` audio data stream's hash, used by `gpod-cp` for identifying duplicate files.  Simple utility to validate input files.

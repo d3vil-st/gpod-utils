@@ -378,6 +378,25 @@ void  gpod_track_fs_hash_destroy(struct gpod_track_fs_hash* htbl_)
     memset(htbl_, 0, sizeof(struct gpod_track_fs_hash));
 }
 
+/* drop a track that is about to be freed: the table's key may be its userdata
+ * (the hash of the first track listed), so move the list to the next track's
+ */
+void  gpod_track_fs_hash_remove(struct gpod_track_fs_hash* htbl_, Itdb_Track* track_)
+{
+    gpointer  key = NULL;
+    gpointer  value = NULL;
+    if (htbl_->tbl == NULL || track_->userdata == NULL ||
+        !g_hash_table_lookup_extended(htbl_->tbl, track_->userdata, &key, &value)) {
+	return;
+    }
+
+    GSList*  l = g_slist_remove((GSList*)value, track_);
+    g_hash_table_steal(htbl_->tbl, key);
+    if (l) {
+	g_hash_table_insert(htbl_->tbl, ((Itdb_Track*)l->data)->userdata, l);
+    }
+}
+
 GSList* gpod_track_fs_hash_lookup(const struct gpod_track_fs_hash* htbl_, const Itdb_Track* track_)
 {
     const guint  hash = gpod_saved_cksum(track_);

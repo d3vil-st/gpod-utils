@@ -49,6 +49,8 @@
 
 #include "lib/gpod-ffmpeg.h"
 #include "lib/gpod-utils.h"
+#include "lib/gpod-waveform.h"
+#include "lib/gpod-wavedb.h"
 
 struct {
     const char*  itdb_path;
@@ -73,6 +75,7 @@ struct {
     } recent;
     unsigned short  max_threads;
     int  mediatype;
+    bool  waveforms;
 } opts = {
    .itdb_path =  NULL,
    .init = false,
@@ -96,6 +99,7 @@ struct {
    },
    .max_threads = 1,
    .mediatype = ITDB_MEDIATYPE_AUDIO,
+   .waveforms = false,
 };
 
 struct {
@@ -300,6 +304,96 @@ static bool  _track_exists(const Itdb_Track* track_, const struct gpod_track_fs_
 }
 
 
+/* -G: waveforms go into the iPod's WaveformDB (gpod-wavedb.h), keyed by the
+ * tracks' dbids.  Those of tracks copied since the last iTunesDB write wait
+ * for the write that commits their track (a failed write deletes the copies,
+ * so they get none); then the WaveformDB is written.  Open with -G, or when
+ * the iPod has one (a replaced track's entry goes).
+ */
+static struct gpod_wave_stats  wave_stats = { 0 };
+static struct gpod_wavedb*  wavedb = NULL;
+
+// a track's generated waveform
+struct gpod_cp_wave {
+    const char*  key;  // the source path, for messages
+    guint8*  data;
+    size_t  n;
+};
+
+struct gpod_wave_pending {
+    char*  key;
+    guint8*  data;
+    size_t  n;
+    const Itdb_Track*  track;
+};
+static GSList*  wave_pending = NULL;
+
+static void  _wave_pending_free(gpointer p_)
+{
+    struct gpod_wave_pending*  p = (struct gpod_wave_pending*)p_;
+    g_free(p->key);
+    g_free(p->data);
+    g_free(p);
+}
+
+static void  _wave_pending_add(const struct gpod_cp_wave* w_, const Itdb_Track* track_)
+{
+    struct gpod_wave_pending*  p = g_new0(struct gpod_wave_pending, 1);
+    p->key = g_strdup(w_->key);
+    p->data = g_malloc(w_->n);
+    memcpy(p->data, w_->data, w_->n);
+    p->n = w_->n;
+    p->track = track_;
+    wave_pending = g_slist_append(wave_pending, p);
+}
+
+// a pending track that -r replaced again in the same batch: it is gone
+static void  _wave_pending_drop(const Itdb_Track* track_)
+{
+    for (GSList* i=wave_pending; i; ) {
+        struct gpod_wave_pending*  p = (struct gpod_wave_pending*)i->data;
+        i = i->next;
+        if (p->track == track_) {
+            wave_pending = g_slist_remove(wave_pending, p);
+            _wave_pending_free(p);
+        }
+    }
+}
+
+// a track's entry, unless it has one: one there is never replaced
+static void  _wave_put(const char* key_, const guint8* data_, size_t n_, const Itdb_Track* track_)
+{
+    if (gpod_wavedb_find(wavedb, track_->dbid)) {
+        return;
+    }
+    const int  err = gpod_wavedb_put(wavedb, track_->dbid, track_->ipod_path, data_, n_);
+    if (err) {
+        gpod_wave_skip(key_, &wave_stats, "write failed: %s", strerror(err));
+    }
+    else {
+        ++wave_stats.written;
+    }
+}
+
+static void  _wave_commit(bool committed_)
+{
+    if (wavedb && committed_)
+    {
+        for (GSList* i=wave_pending; i; i=i->next) {
+            struct gpod_wave_pending*  p = (struct gpod_wave_pending*)i->data;
+            _wave_put(p->key, p->data, p->n, p->track);
+        }
+
+        char*  err = NULL;
+        if (gpod_wavedb_commit(wavedb, false, &err)) {
+            g_print("waveforms: cannot write the WaveformDB: %s\n", err);  // tried again at the next write
+        }
+        g_free(err);
+    }
+    g_slist_free_full(wave_pending, _wave_pending_free);
+    wave_pending = NULL;
+}
+
 /* writes the itunedb and clears pending list
  * if the itunes write fails, rollback all the files listed in pending
  */
@@ -325,6 +419,7 @@ static int  gpod_write_db(Itdb_iTunesDB* itdb, const char* mountpoint, GSList** 
 
 	ret = false;
     }
+    _wave_commit(ret);
 
     if (pending) {
 	g_slist_free_full(*pending, g_free);
@@ -334,6 +429,23 @@ static int  gpod_write_db(Itdb_iTunesDB* itdb, const char* mountpoint, GSList** 
     return ret ? 0 : -1;
 }
 
+/* -G: a new track needs a generated waveform; a duplicate only if one of the
+ * copies already on the iPod has none.  Under the copy lock.
+ */
+static bool  _wave_generate_needed(const struct gpod_track_fs_hash* tfsh_, const Itdb_Track* track_)
+{
+    GSList*  existing = opts.cksum ? gpod_track_fs_hash_lookup(tfsh_, track_) : NULL;
+    if (existing == NULL) {
+        return true;
+    }
+    for (GSList* i=existing; i; i=i->next) {
+        if (!gpod_wavedb_find(wavedb, ((const Itdb_Track*)i->data)->dbid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
                           Itdb_iTunesDB* itdb, Itdb_Playlist* mpl_, Itdb_Track** track_, const char* mountpoint, uint32_t* added_, uint32_t* dupl_,
                           struct gpod_ff_transcode_ctx* xfrm_, const guint xcodetime_, const char* path_,
@@ -341,6 +453,7 @@ static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
                           struct gpod_track_fs_hash*  tfsh_,
                           Itdb_Playlist**  recentpl_,
                           GHashTable* tracks_, GSList** replaced_,
+                          const struct gpod_cp_wave* wave_,
                           GError** error_)
 {
     Itdb_Track*  track = *track_;
@@ -351,6 +464,13 @@ static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
 
     if (dupl) {
         gpod_cp_log(lctx_, "{ title='%s' artist='%s' album='%s' ipod_path= *** DUPL %lu *** }\n", track->title ? track->title : "", track->artist ? track->artist : "", track->album ? track->album : "", gpod_saved_cksum(track));
+        if (wave_->data) {
+            // already on the iPod (and committed): the copies without an
+            // entry get one, in the WaveformDB at the next write
+            for (GSList* i=gpod_track_fs_hash_lookup(tfsh_, track); i; i=i->next) {
+                _wave_put(wave_->key, wave_->data, wave_->n, (const Itdb_Track*)i->data);
+            }
+        }
         itdb_track_free(*track_);
         *track_ = NULL;
 	++(*dupl_);
@@ -382,6 +502,9 @@ static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
             gpod_cp_log(lctx_, "{ title='%s' artist='%s' album='%s' coverart=%s ipod_path='%s' }\n", track->title ? track->title : "", track->artist ? track->artist : "", track->album ? track->album : "", itdb_track_has_thumbnails(track) ? "yes" : "no", track->ipod_path);
 
             *pending_ = g_slist_append(*pending_, g_strdup(track->ipod_path));
+            if (wave_->data) {
+                _wave_pending_add(wave_, track);
+            }
 
             switch (track->mediatype) {
                 case ITDB_MEDIATYPE_AUDIO:  ++stats.music;  break;
@@ -434,6 +557,10 @@ static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
                     char  path[PATH_MAX] = { 0 };
                     sprintf(path, "%s/%s", itdb_get_mountpoint(itdb), existing_trk->ipod_path);
                     g_unlink(path);
+                    _wave_pending_drop(existing_trk);
+                    if (wavedb && gpod_wavedb_drop(wavedb, existing_trk->dbid)) {
+                        ++wave_stats.deleted;
+                    }
 
                     struct gpod_replaced*  replaced = (struct gpod_replaced*)g_malloc0(sizeof(struct gpod_replaced));
                     replaced->title = g_strdup(existing_trk->title);
@@ -442,6 +569,8 @@ static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
                     strncpy(replaced->path, existing_trk->ipod_path, PATH_MAX);
                     strncpy(replaced->new_path, track->ipod_path, PATH_MAX);
 
+                    // the checksum table must not keep the freed track
+                    gpod_track_fs_hash_remove(tfsh_, existing_trk);
                     itdb_track_remove(existing_trk);
 
                     *(replaced_) = g_slist_append(*(replaced_), (gpointer)replaced);
@@ -614,16 +743,36 @@ void gpod_cp_thread(gpointer args_, gpointer pool_args_)
             goto thread_cleanup;
         }
 
+        struct gpod_cp_wave  wave = { args->path, NULL, 0 };
+        if (opts.waveforms && !(track->mediatype & ITDB_MEDIATYPE_MOVIE))
+        {
+            g_mutex_lock(&pargs->cp_lck);
+            const bool  generate = _wave_generate_needed(pargs->tfsh, track);
+            g_mutex_unlock(&pargs->cp_lck);
+
+            // the decode is the slow part: it runs alongside the other tracks
+            if (generate) {
+                char*  werr = NULL;
+                if (gpod_ff_waveform(args->path, &wave.data, &wave.n, &werr) < 0) {
+                    g_mutex_lock(&pargs->cp_lck);
+                    gpod_wave_skip(args->path, &wave_stats, "cannot generate: %s", werr ? werr : "<unknown error>");
+                    g_mutex_unlock(&pargs->cp_lck);
+                }
+                g_free(werr);
+            }
+        }
+
         g_mutex_lock(&pargs->cp_lck);
         if (gpod_cp_track(&lctx,
                           pargs->itdb, pargs->mpl, &track, pargs->mountpoint, pargs->added, pargs->dupl,
                           &xfrm, then-now, args->path, pargs->pending, pargs->tfsh, &pargs->recentpl,
-                          pargs->tracks, pargs->replaced,
+                          pargs->tracks, pargs->replaced, &wave,
                           &error) < 0) {
             ++(pargs->fatal);
         }
 
         g_mutex_unlock(&pargs->cp_lck);
+        g_free(wave.data);
     }
 
 thread_cleanup:
@@ -806,6 +955,8 @@ void  _usage(const char* argv0_)
 	     "    -m  --tracks-media-type        <media type>             podcast|audiobook (audio/video determined automatically)\n"
 	     "    -t  --tracks-time-added        <time added>             spoof 'added' time to specified date in ISO8601\n"
 	     "    -a  --disable-artwork                                   disable sync'ing artwork from audio file to iPod\n"
+	     "    -G  --waveforms-generate                                make a seek bar waveform from the audio (its loudness) for each track,\n"
+	     "                                                            into the iPod's WaveformDB; never replaces one already there\n"
 	     "\n"
 	     "  Encoding (forced xcode of iPod unsupported formats)\n"
 	     "    -e  --encoder                  <%s>           transcode via ffmpeg/libavcodec <%s> - default: %s\n"
@@ -813,7 +964,8 @@ void  _usage(const char* argv0_)
 	     "    -q  --encoder-quality          <0-9>                    VBR level (ffmpeg -q:a 0-9)\n"
 	     "                                   <128,160,192,256,320>    CBR 128..320k (not applicable for alac)\n"
 	     "    -d  --encoder-metadata-sync    <Y|N>                    sync metadata - default: Y\n"
-	     "    -L  --native-flac                                       copy flac as is without xcode (like alac), for iPod fw with flac support\n"
+	     "    -L  --native-formats                                    copy flac, ogg vorbis and ogg opus as is without xcode (like alac), for iPod fw\n"
+	     "                                                            that plays them (--native-flac is the same)\n"
 	     "    -X  --transcode-lossless                                transcode iPod supported lossless (alac, -L flac) with the encoder too\n"
 	     "\n"
 	     "  Playlist\n"
@@ -851,11 +1003,13 @@ int main (int argc, char *argv[])
 	{"tracks-media-type", 		1, 0, 'm' },
 	{"tracks-time-added", 		1, 0, 't' },
 	{"disable-artwork", 		0, 0, 'a' },
+	{"waveforms-generate", 		0, 0, 'G' },
 
 	{"encoder", 			1, 0, 'e' },
 	{"disable-encoder-fallback", 	0, 0, 'E' },
 	{"encoder-quality", 		1, 0, 'q' },
 	{"encoder-metadata-sync", 	2, 0, 'd' },
+	{"native-formats", 		0, 0, 'L' },
 	{"native-flac", 		0, 0, 'L' },
 	{"transcode-lossless", 		0, 0, 'X' },
 
@@ -989,6 +1143,7 @@ int main (int argc, char *argv[])
 		}
 	    } break;
 
+            case 'G':  opts.waveforms = true;  break;
             case 'P':  opts.recent.pl = optarg;  break;
             case 'n':  opts.recent.limit = atoi(optarg);  break;
 
@@ -1170,6 +1325,15 @@ int main (int argc, char *argv[])
     }
 
 
+    if (opts.waveforms || gpod_wavedb_exists(mountpoint)) {
+        char*  warn = NULL;
+        wavedb = gpod_wavedb_open(mountpoint, &warn);
+        if (warn) {
+            g_print("waveforms: %s, starting a new WaveformDB\n", warn);
+            g_free(warn);
+        }
+    }
+
     Itdb_Playlist*  mpl = itdb_playlist_mpl(itdb);
 
     uint32_t  added = 0;
@@ -1241,7 +1405,7 @@ int main (int argc, char *argv[])
 
     guint  then = g_get_monotonic_time();
 
-    struct gpod_track_fs_hash  tfsh;
+    struct gpod_track_fs_hash  tfsh = { 0 };
     if (opts.cksum && (support & (SUPPORT_DEVICE|SUPPORT_FORCED) )) {
 	g_printf("generating internal cksums...\n");
         gpod_track_fs_hash_init(&tfsh, itdb);
@@ -1341,6 +1505,10 @@ int main (int argc, char *argv[])
 	ret = gpod_write_db(itdb, mountpoint, NULL);
     }
 
+    if (opts.waveforms) {
+        gpod_wave_summary(&wave_stats);
+    }
+
     char duration[32] = { 0 };
     gpod_duration(duration, then, g_get_monotonic_time());
     char xcode_duration[32] = { 0 };
@@ -1362,6 +1530,8 @@ int main (int argc, char *argv[])
     itdb_device_free(itdev);
     itdb_free(itdb);
 
+    gpod_wavedb_close(wavedb);
+    wavedb = NULL;
     gpod_cp_destroy();
 
     return ret;
