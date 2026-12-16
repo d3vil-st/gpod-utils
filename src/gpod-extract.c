@@ -410,6 +410,8 @@ int main (int argc, char **argv)
     }
 
     gpod_setlocale();
+    // read-only on the iPod: a signal ends the run, deleting a file half extracted
+    gpod_signals_init(false);
 
     strcpy(mountpoint, opts.itdb_path);
 
@@ -521,7 +523,10 @@ int main (int argc, char **argv)
 	    char  eta[32];
 	    g_print("[%3u/%u]  id=%u %s -> %s%s\n", stats.ttl+1, N, track->id, track->ipod_path, dest_full,
 		    gpod_eta(eta, then, stats.ttl + stats.failed, N));
-	    if (_extract(src, dest_full, opts.sync_meta ? track : NULL) < 0) {
+	    gpod_tmpfile_add(dest_full);
+	    const int  xret = _extract(src, dest_full, opts.sync_meta ? track : NULL);
+	    gpod_tmpfile_remove(dest_full);
+	    if (xret < 0) {
 	        g_printerr("%s - FAILED\n", track->ipod_path);
 		g_unlink(dest_full);
 		ret = 1;

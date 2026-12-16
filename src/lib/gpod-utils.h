@@ -30,8 +30,8 @@ extern "C" {
 #include <glib.h>
 #include <gpod/itdb.h>
 
-// define this signal if needed
-extern int __attribute__((weak)) gpod_signal;
+// gpod_signal, gpod_stop: stopping with a signal
+#include "gpod-signal.h"
 
 
 const char*  gpod_setlocale();

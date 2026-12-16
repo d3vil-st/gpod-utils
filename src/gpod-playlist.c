@@ -84,6 +84,10 @@ void  _usage(char* argv0_)
              "    eg: -c 'Top Rock' -S -e 'genre ~ Rock' -e 'rating >= 4' -L 50:songs:recent\n"
              "\n"
              "    Track ids/ipod paths can be determined using gpod-ls\n"
+	     "\n"
+	     "  SIGINT/SIGTERM/SIGHUP: -a/-r take no new tracks, what was done is written, then a last\n"
+	     "  line 'stopped: interrupted by signal, <done> of <total> done, saved' and exit status 130;\n"
+	     "  a second signal quits at once.  An iPod mounted read-only: exit status 1, before any work\n"
              "\n"
             , basename);
     g_free (basename);
@@ -600,6 +604,15 @@ static void  _list_pl_tracks(Itdb_Playlist* pl_)
     g_print("'%s' tracks=%u\n", pl_->name ? pl_->name : "", N);
 }
 
+/* A signal (SIGINT, SIGTERM, SIGHUP) stops -a/-r taking new tracks; what was
+ * done is written and the run ends with the stopped: line (gpod-signal.h).
+ * The other operations are one item, always finished.
+ */
+static struct {
+    unsigned  done;
+    unsigned  total;
+} progress = { 0, 1 };
+
 /* op functions return -1 on refusal/error, otherwise number of changes */
 
 static int  _pl_create(Itdb_iTunesDB* itdb_, const char* name_)
@@ -766,9 +779,11 @@ static int  _pl_add_tracks(Itdb_iTunesDB* itdb_, Itdb_Playlist* pl_, char* argv_
     int  added = 0;
     unsigned  requested = 0;
 
-    for (char** p=argv_; *p; ++p)
+    progress.total = N_;
+    for (char** p=argv_; *p && !gpod_stop; ++p)
     {
         ++requested;
+        progress.done = requested;
         Itdb_Track*  track = _resolve_track(itdb_, *p, &idtree, &pathhash);
 
         if (track == NULL) {
@@ -814,9 +829,11 @@ static int  _pl_remove_tracks(Itdb_iTunesDB* itdb_, Itdb_Playlist* pl_, char* ar
     int  removed = 0;
     unsigned  requested = 0;
 
-    for (char** p=argv_; *p; ++p)
+    progress.total = N_;
+    for (char** p=argv_; *p && !gpod_stop; ++p)
     {
         ++requested;
+        progress.done = requested;
         Itdb_Track*  track = _resolve_track(itdb_, *p, &idtree, &pathhash);
 
         if (track == NULL) {
@@ -979,6 +996,18 @@ main (int argc, char *argv[])
 	strcpy(mountpoint, opts.itdb_path);
     }
 
+    if (op != OP_LIST)
+    {
+        // before any work: on an iPod mounted read-only the write would fail
+        if (!gpod_writable("gpod-playlist", opts.itdb_path)) {
+            return 1;
+        }
+        /* a signal: -a/-r stop taking new tracks; what was done is written
+         * (the other operations are quick, always finished)
+         */
+        gpod_signals_init(true);
+    }
+
     gpod_setlocale();
 
     const char*  argtype = "unknown";
@@ -1084,7 +1113,11 @@ main (int argc, char *argv[])
     if (changes < 0) {
         ret = 1;
     }
+    if (op != OP_ADD && op != OP_REMOVE) {
+        progress.done = 1;
+    }
 
+    char*  save_err = NULL;
     if (changes > 0)
     {
         g_print("sync'ing iPod ...\n");
@@ -1092,10 +1125,17 @@ main (int argc, char *argv[])
 
         if (error) {
             g_printerr("failed to write playlists iPod database - %s\n", error->message ? error->message : "<unknown error>");
+             save_err = g_strdup_printf("iTunesDB: %s", error->message ? error->message : "<unknown error>");
              g_error_free (error);
              ret = 1;
         }
     }
+
+    if (gpod_stop) {
+        // last, once all is written: for the caller (gpod-signal.h)
+        ret = gpod_stopped(progress.done, progress.total, save_err);
+    }
+    g_free(save_err);
 
 
 cleanup:

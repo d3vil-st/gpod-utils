@@ -529,6 +529,8 @@ main (int argc, char *argv[])
     }
 
     gpod_setlocale();
+    // read-only: a signal ends the run, deleting a -d database not yet written
+    gpod_signals_init(false);
 
     const char*  argtype = "unknown";
     if (g_file_test(opts.itdb_path, G_FILE_TEST_IS_DIR)) {
@@ -576,6 +578,12 @@ main (int argc, char *argv[])
 	    return -1;
         }
 
+        gpod_tmpfile_add(opts.db_path);
+        {
+            char*  journal = g_strconcat(opts.db_path, "-journal", NULL);
+            gpod_tmpfile_add(journal);
+            g_free(journal);
+        }
         if (sqlite3_open(opts.db_path, &hdl) != SQLITE_OK) {
             g_printerr("failed to open '%s': %s\n", opts.db_path, sqlite3_errmsg(hdl));
             sqlite3_close(hdl);
@@ -706,6 +714,13 @@ main (int argc, char *argv[])
     if (hdl) {
         sqlite3_exec(hdl, "COMMIT TRANSACTION", NULL, NULL, NULL);
         sqlite3_close(hdl);
+    }
+    if (opts.db_path) {
+        // written: it stays
+        gpod_tmpfile_remove(opts.db_path);
+        char*  journal = g_strconcat(opts.db_path, "-journal", NULL);
+        gpod_tmpfile_remove(journal);
+        g_free(journal);
     }
 #endif
     hash_tbl_free(&htbl);

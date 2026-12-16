@@ -130,6 +130,10 @@ void  _usage(const char* argv_)
 	     "\n"
 	     "    -M  --mount-point  <iPod mount>  default: $IPOD_MOUNT_POINT, else /run/media/$USER/IPOD\n"
 	     "    -S  --santize  [Y|N]    sanitize text tags, chars like ’ to '\n"
+	     "\n"
+	     "  SIGINT/SIGTERM/SIGHUP: no new tracks are updated, what was done is written, then a last\n"
+	     "  line 'stopped: interrupted by signal, <done> of <total> done, saved' and exit status 130;\n"
+	     "  a second signal quits at once.  An iPod mounted read-only: exit status 1, before any work\n"
              , basename);
     g_free (basename);
     exit(-1);
@@ -252,9 +256,18 @@ main (int argc, char *argv[])
         _usage(argv[0]);
     }
 
+    // before any work: on an iPod mounted read-only the write would fail
+    if (!gpod_writable("gpod-tag", mpt)) {
+        return 1;
+    }
+
     _sanitize(&opts);
 
     gpod_setlocale();
+    /* a signal stops taking new tracks: those updated are written, and the
+     * run ends with the stopped: line (gpod-signal.h)
+     */
+    gpod_signals_init(true);
 
     if (g_file_test(mpt, G_FILE_TEST_IS_DIR)) {
 	itdb = itdb_parse (mpt, &error);
@@ -319,7 +332,7 @@ main (int argc, char *argv[])
     const char*  p = NULL;
     GHashTable*  hash = NULL;
     int  i = optind;
-    while (i < argc)
+    while (i < argc && !gpod_stop)
     {
         ++requested;
         p = argv[i++];
@@ -414,6 +427,7 @@ main (int argc, char *argv[])
 	hash = NULL;
     }
 
+    char*  save_err = NULL;
     if (updated)
     {
         g_print("sync'ing iPod ... updated %d/%d\n", updated, requested);
@@ -421,14 +435,21 @@ main (int argc, char *argv[])
 
         if (error) {
             g_printerr("failed to write iPod database, %d files NOT updated - %s\n", requested, error->message ? error->message : "<unknown error>");
+             save_err = g_strdup_printf("iTunesDB: %s", error->message ? error->message : "<unknown error>");
              g_error_free (error);
              ret = 1;
         }
         g_print("updated iPod %u items, total tracks=%u\n", ret == 0 ? updated : 0, g_list_length(itdb_playlist_mpl(itdb)->members));
     }
-    else {
+    else if (!gpod_stop) {
         g_printerr("failed to update\n");
     }
+
+    if (gpod_stop) {
+        // last, once all is written: for the caller (gpod-signal.h)
+        ret = gpod_stopped(requested, N, save_err);
+    }
+    g_free(save_err);
 
 cleanup:
     itdb_device_free(itdev);

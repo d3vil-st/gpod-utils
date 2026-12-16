@@ -41,31 +41,14 @@
 #include "lib/gpod-waveform.h"
 #include "lib/gpod-wavedb.h"
 
-int gpod_signal = 0;
-bool gpod_stop = false;
-
-static void  _sighandler(const int sig_)
-{
-    gpod_signal = sig_;
-    gpod_stop = true;
-}
-
-int  gpod_rm_init()
-{
-    struct sigaction  act, oact;
-
-    memset(&act,  0, sizeof(struct sigaction));
-    memset(&oact, 0, sizeof(struct sigaction));
-
-    act.sa_handler = _sighandler;
-    sigemptyset(&act.sa_mask);
-
-    const int   sigs[] = { SIGINT, SIGTERM, SIGHUP, -1 };
-    const int*  p = sigs;
-    while (*p != -1) {
-        sigaddset(&act.sa_mask, *p++);
-    }
-}
+/* A signal (SIGINT, SIGTERM, SIGHUP) stops taking new tracks: the one in hand
+ * is removed, the iTunesDB and the WaveformDB written, and the run ends with
+ * the stopped: line (gpod-signal.h).
+ */
+static struct {
+    unsigned  done;
+    unsigned  total;
+} progress = { 0, 0 };
 
 
 static bool  _remove_confirm(bool interactv_, const char* fmt_, ...)
@@ -82,9 +65,13 @@ static bool  _remove_confirm(bool interactv_, const char* fmt_, ...)
 	/* remember getchar() on the term will also get the '\n' on the next
 	 * getchar() call - cheaply flush the buffer afterwards
 	 * */
-        char  c = getchar();
+        int  c = getchar();
 	bool  more = false;
-	while (c != '\n' && getchar() != '\n') {
+	while (c != '\n' && c != EOF) {
+	    const int  next = getchar();
+	    if (next == '\n' || next == EOF) {
+		break;
+	    }
 	    more = true;
 	}
 	if (more) {
@@ -188,6 +175,8 @@ static void  autoclean(bool interactv_, Itdb_iTunesDB* itdb_, uint64_t* removed_
     gpointer  key;
     gpointer  value;
 
+    // the duplicates first, for the stopped: line's total
+    GSList*  dupls = NULL;
     GHashTableIter  i;
     g_hash_table_iter_init (&i, htbl);
     while (g_hash_table_iter_next(&i, &key, &value))
@@ -195,12 +184,23 @@ static void  autoclean(bool interactv_, Itdb_iTunesDB* itdb_, uint64_t* removed_
         GSList*  l = (GSList*)value;
         if (g_slist_length(l) > 1)
         {
+	    dupls = g_slist_prepend(dupls, l);
+	    progress.total += g_slist_length(l) - 1;
+	}
+    }
+    dupls = g_slist_reverse(dupls);
+
+    for (GSList* d=dupls; d!=NULL && !gpod_stop; d=d->next)
+    {
+        GSList*  l = (GSList*)d->data;
+        {
 	    const Itdb_Track*  h = (Itdb_Track*)l->data;
 	    const guint  h_cksum = gpod_saved_cksum(h);
 
-            for (GSList* j=l->next; j!=NULL; j=j->next) {
+            for (GSList* j=l->next; j!=NULL && !gpod_stop; j=j->next) {
 		Itdb_Track*  track = (Itdb_Track*)j->data;
 		const guint  t_cksum = gpod_saved_cksum(track);
+		++progress.done;
 
 		if (h->size == track->size &&
 		     ( (h_cksum == 0 || t_cksum == 0) ||
@@ -218,6 +218,7 @@ static void  autoclean(bool interactv_, Itdb_iTunesDB* itdb_, uint64_t* removed_
             }
         }
     }
+    g_slist_free(dupls);
 
     gpod_track_fs_hash_destroy(&tfsh);
 }
@@ -246,7 +247,11 @@ void  _usage(const char* argv0_)
 	     "    Filenames are provided relative to the iPod mountpoint; ie\n"
 	     "      /iPod_Control/Music/F08/NCQQ.mp3\n\n"
 	     "\n"
-	     "    Filenames <-> tracks cab be determined using gpod-ls\n",
+	     "    Filenames <-> tracks cab be determined using gpod-ls\n"
+	     "\n"
+	     "  SIGINT/SIGTERM/SIGHUP: no new tracks are removed, what was done is written, then a last\n"
+	     "  line 'stopped: interrupted by signal, <done> of <total> done, saved' and exit status 130;\n"
+	     "  a second signal quits at once.  An iPod mounted read-only: exit status 1, before any work\n",
 	     basename);
     g_free (basename);
     exit(-1);
@@ -302,8 +307,13 @@ main (int argc, char *argv[])
         _usage(argv[0]);
     }
 
+    // before any work: on an iPod mounted read-only the removals would fail
+    if (!gpod_writable("gpod-rm", opts.itdb_path)) {
+        return 1;
+    }
 
     gpod_setlocale();
+    gpod_signals_init(true);
 
     Itdb_Device*  itdev = NULL;
 
@@ -372,12 +382,14 @@ main (int argc, char *argv[])
     }
     char**  p = &argv[optind];
     const unsigned  N = argv+argc - p;
+    progress.total += N;
 
     GTree*  tree = NULL;
     GHashTable*  hash = NULL;
     while (!gpod_stop && *p)
     {
         ++requested;
+        ++progress.done;
         const char*  arg = *p++;
 
 	// is it a path or an id
@@ -463,6 +475,7 @@ main (int argc, char *argv[])
 	hash = NULL;
     }
 
+    char*  save_err = NULL;
     if (removed)
     {
         const unsigned  spl_updated = gpod_spl_refresh(itdb);
@@ -475,6 +488,7 @@ main (int argc, char *argv[])
 
         if (error) {
             g_printerr("failed to write iPod database, %d files physically removed but NOT from database - %s\n", requested, error->message ? error->message : "<unknown error>");
+             save_err = g_strdup_printf("iTunesDB: %s", error->message ? error->message : "<unknown error>");
              g_error_free (error);
              ret = 1;
         }
@@ -483,6 +497,7 @@ main (int argc, char *argv[])
             char*  err = NULL;
             if (gpod_wavedb_commit(wavedb, &err)) {
                 g_printerr("failed to write the WaveformDB - %s\n", err);
+                save_err = g_strdup_printf("WaveformDB: %s", err);
             }
             g_free(err);
         }
@@ -495,6 +510,12 @@ main (int argc, char *argv[])
 
 
     g_print("iPod total tracks=%u  removed %u/%u items %s\n", g_list_length(itdb_playlist_mpl(itdb)->members), ret < 0 ? 0 : removed, requested, stats_size);
+
+    if (gpod_stop) {
+        // last, once all is written: for the caller (gpod-signal.h)
+        ret = gpod_stopped(progress.done, progress.total, save_err);
+    }
+    g_free(save_err);
 
 
 cleanup:

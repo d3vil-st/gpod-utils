@@ -221,6 +221,7 @@ _track(const char* file_, struct gpod_ff_transcode_ctx* xfrm_, uint64_t uuid_, I
 	     * indicator a on-the-fly transcoded file
 	     */
 	    snprintf(xfrm_->path, PATH_MAX, "%s-%u-%" PRIu64 ".%s", xfrm_->tmpprfx, xfrm_->audio_opts.codec_id, uuid_, xfrm_->extn);
+	    gpod_tmpfile_add(xfrm_->path);  // until the thread deletes it
 
 	    if (gpod_ff_transcode(&mi, xfrm_, err_) < 0) {
 		char err[1024];
@@ -327,6 +328,12 @@ static bool  _track_exists(const Itdb_Track* track_, const struct gpod_track_fs_
 static struct gpod_wave_stats  wave_stats = { 0 };
 static struct gpod_wavedb*  wavedb = NULL;
 
+/* for the stopped: line: an iTunesDB write that failed loses its tracks (their
+ * files are deleted), so it stays; the WaveformDB's last write counts
+ */
+static char*  itdb_err = NULL;
+static char*  wave_err = NULL;
+
 // a track's generated waveform
 struct gpod_cp_wave {
     const char*  key;  // the source path, for messages
@@ -399,8 +406,11 @@ static void  _wave_commit(bool committed_)
         }
 
         char*  err = NULL;
+        g_free(wave_err);
+        wave_err = NULL;
         if (gpod_wavedb_commit(wavedb, &err)) {
             g_print("waveforms: cannot write the WaveformDB: %s\n", err);  // tried again at the next write
+            wave_err = g_strdup_printf("WaveformDB: %s", err);
         }
         g_free(err);
     }
@@ -419,12 +429,15 @@ static int  gpod_write_db(Itdb_iTunesDB* itdb, const char* mountpoint, GSList** 
     bool  ret = true;
 
     if (error) {
-	g_printerr("failed write iPod database, %u files NOT added- %s\n", g_slist_length(*pending), error->message ? error->message : "<unknown error>");
+	g_printerr("failed write iPod database, %u files NOT added- %s\n", pending ? g_slist_length(*pending) : 0, error->message ? error->message : "<unknown error>");
+	if (itdb_err == NULL) {
+	    itdb_err = g_strdup_printf("iTunesDB: %s", error->message ? error->message : "<unknown error>");
+	}
 	g_error_free(error);
 	error = NULL;
 
 	// try to clean up the copied data that will dangle
-	GSList*  pi = *pending;
+	GSList*  pi = pending ? *pending : NULL;
 	for (; pi; pi = pi->next) {
 	    char  rollback[PATH_MAX];
 	    sprintf(rollback, "%s%s", mountpoint, pi->data);
@@ -613,12 +626,11 @@ static int  gpod_cp_track(const struct gpod_cp_log_ctx* lctx_,
 
     if (xfrm_->path[0]) {
         g_unlink(xfrm_->path);
+        gpod_tmpfile_remove(xfrm_->path);
+        xfrm_->path[0] = '\0';
     }
     return 0;
 }
-
-int gpod_signal = 0;
-static bool  gpod_stop = false;
 
 struct gpod_cp_pool_args {
     unsigned  fatal;
@@ -713,6 +725,7 @@ void gpod_cp_thread(gpointer args_, gpointer pool_args_)
     char*  err = NULL;
     Itdb_Track*  track = NULL;
     struct gpod_ff_transcode_ctx  xfrm;
+    xfrm.path[0] = '\0';
 
     const struct gpod_cp_log_ctx  lctx = {
       args->requested, args->N, args->path
@@ -753,10 +766,8 @@ void gpod_cp_thread(gpointer args_, gpointer pool_args_)
     }
     else
     {
+        // a track in hand is finished, even once stopping
         now = g_get_monotonic_time();
-        if (gpod_stop) {
-            goto thread_cleanup;
-        }
 
         struct gpod_cp_wave  wave = { args->path, NULL, 0 };
         if (opts.waveforms && gpod_wave_music(track->mediatype))
@@ -791,6 +802,11 @@ void gpod_cp_thread(gpointer args_, gpointer pool_args_)
     }
 
 thread_cleanup:
+    // a transcode that failed, or a track not copied
+    if (xfrm.path[0]) {
+        g_unlink(xfrm.path);
+        gpod_tmpfile_remove(xfrm.path);
+    }
     if (error) {
         g_error_free(error);
         error = NULL;
@@ -799,34 +815,14 @@ thread_cleanup:
 }
 
 
-static void  _sighandler(const int sig_)
-{
-    gpod_signal = sig_;
-    gpod_stop = true;
-}
-
 #define GPOD_CP_LOCKFILE  "/tmp/.gpod-cp.pid"
 static int  gpod_lockfd;
 int  gpod_cp_init()
 {
-    struct sigaction  act, oact;
-
-    memset(&act,  0, sizeof(struct sigaction));
-    memset(&oact, 0, sizeof(struct sigaction));
-
-    act.sa_handler = _sighandler;
-    sigemptyset(&act.sa_mask);
-
-    const int   sigs[] = { SIGINT, SIGTERM, SIGHUP, -1 };
-    const int*  p = sigs;
-    while (*p != -1) {
-        sigaddset(&act.sa_mask, *p++);
-    }
-
-    p = sigs;
-    while (*p != -1) {
-        sigaction(*p++, &act, &oact);
-    }
+    /* a signal stops taking new tracks; those in hand are copied, the iTunesDB
+     * and WaveformDB written (gpod-signal.h)
+     */
+    gpod_signals_init(true);
 
 
     // this is a cheap attempt to stop multiple updates potentially killing your iTunesDB
@@ -839,6 +835,8 @@ int  gpod_cp_init()
     {
         return -errno;
     }
+    // a second signal, ending the process, doesn't leave it behind
+    gpod_tmpfile_add(GPOD_CP_LOCKFILE);
     char  buf[16];
     sprintf(buf, "%u\n", getpid());
     write(gpod_lockfd, buf, strlen(buf));
@@ -850,6 +848,7 @@ void  gpod_cp_destroy()
     flock(gpod_lockfd, LOCK_UN);
     close(gpod_lockfd);
     unlink(GPOD_CP_LOCKFILE);
+    gpod_tmpfile_remove(GPOD_CP_LOCKFILE);
 }
 
 
@@ -989,6 +988,12 @@ void  _usage(const char* argv0_)
 	     "    -P  --playlist-name            <name>                   generate specific 'recently added' playlist - if not specified, default 'Recent' playlists are generated\n"
 	     "    -3  --playlist-with-m3u                                 generate optional m3u equivalent playlist\n"
 	     "    -n  --playlist-limit           <limit>                  recently added' pl limit - 0 to disable Recent playlists generation\n"
+	     "\n"
+	     "  Signals\n"
+	     "    SIGINT/SIGTERM/SIGHUP: no new tracks are taken, those in hand (copies, transcodes) are finished and\n"
+	     "    written with the iTunesDB and WaveformDB, then a last line 'stopped: interrupted by signal, <done> of\n"
+	     "    <total> done, saved' and exit status 130; a second signal quits at once.  An iPod mounted read-only:\n"
+	     "    exit status 1, before any work\n"
              "\n"
              ,basename, encoders, encoders_libavc, gpod_ff_enc_supported(opts.enc)->name);
     g_free (basename);
@@ -1245,10 +1250,17 @@ int main (int argc, char *argv[])
     }
 
     char  mountpoint[PATH_MAX] = { 0 };
+    const bool  mpt_given = opts.itdb_path != NULL;
     if (opts.itdb_path == NULL) {
 	opts.itdb_path = gpod_default_mountpoint(mountpoint, sizeof(mountpoint));
     }
-    else
+
+    // before any work: on an iPod mounted read-only every write would fail
+    if (opts.itdb_path && !gpod_writable("gpod-cp", opts.itdb_path)) {
+        return 1;
+    }
+
+    if (mpt_given)
     {
         if (opts.init)
         {
@@ -1336,7 +1348,7 @@ int main (int argc, char *argv[])
     }
 
     // everything is ok, writes/updates can start so lock
-    if ( (ret = gpod_cp_init() < 0)) {
+    if ( (ret = gpod_cp_init()) < 0) {
         g_printerr("unable to obtain process lock on %s (%s) - exitting to avoid concurrent iTunesDB update\n", GPOD_CP_LOCKFILE, strerror(-ret));
         return 2;
     }
@@ -1518,6 +1530,10 @@ int main (int argc, char *argv[])
     if (pending && g_slist_length(pending)) {
 	ret = gpod_write_db(itdb, mountpoint, &pending);
     }
+    else if (gpod_stop && added == 0) {
+	// stopped before any track was added: the iTunesDB is as it was
+	_wave_commit(true);
+    }
     else {
 	// force the write for playlist generation
 	ret = gpod_write_db(itdb, mountpoint, NULL);
@@ -1545,12 +1561,19 @@ int main (int argc, char *argv[])
 
     g_print("iPod total tracks=%u  %u/%u items %s  dupl=%u  music=%u video=%u other=%u  in %s%s (ttl xcode %s)\n", g_list_length(itdb_playlist_mpl(itdb)->members), ret < 0 ? 0 : added, N, stats_size, dupl, stats.music, stats.video, stats.other, duration, userterm, xcode_duration);
 
+    if (gpod_stop) {
+	// last, once all is written: for the caller (gpod-signal.h)
+	ret = gpod_stopped((unsigned)g_atomic_int_get(&cp_done), N, itdb_err ? itdb_err : wave_err);
+    }
+
     itdb_device_free(itdev);
     itdb_free(itdb);
 
     gpod_wavedb_close(wavedb);
     wavedb = NULL;
     gpod_cp_destroy();
+    g_free(itdb_err);
+    g_free(wave_err);
 
     return ret;
 }

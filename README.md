@@ -49,6 +49,26 @@ $ gpod cp foo.flac                      # same as gpod-cp -M /run/media/ray/IPOD
 ```
 An explicit `-M` always takes precedence.  `gpod-cp -I` (initialise a device) still requires an explicit `-M`.
 
+### Stopping with a signal
+The tools that write to the `iPod` (`gpod-cp`, `gpod-rm`, `gpod-tag`, `gpod-playlist` and `gpod-verify` in every mode but `-w`) stop gracefully on `SIGINT` (Ctrl-C), `SIGTERM` or `SIGHUP`, so that a program running them can cancel a long operation without losing the work already done or leaving the `iPod` half written:
+
+- the first signal: no new item (track, file) is taken; those in hand are finished, worker threads included (`gpod-cp`'s copies and transcodes, `gpod-verify`'s `-c`/`-C` checksums and `-G` waveforms over `-T` threads); then all that was done is written, the `iTunesDB` (if it changed) and the `WaveformDB`, the usual summary lines are printed and, last of all on stdout, one line:
+  ```
+  stopped: interrupted by signal, <done> of <total> done, saved
+  ```
+  or, if a write failed, `stopped: interrupted by signal, <done> of <total> done, save failed: <error>`; the exit status is 130.  `<done>` counts the items finished, those with a line of their own (`gpod-cp`'s `[N/M]` lines, `gpod-rm`'s, `gpod-tag`'s, `gpod-playlist -a`/`-r`'s), `<total>` the items asked for; `gpod-verify` counts the pass the signal cut short: the `iPod`'s files (check, `-a`, `-d`), the checksums (`-c`/`-C`) or the waveforms (`-G`).  The other `gpod-playlist` operations are one item, always finished.
+- a second signal ends the process at once, by that signal: what was written so far stays, the temporary files (transcodes, `WaveformDB.tmp`, `gpod-cp`'s lock file) are deleted.  No `stopped:` line.
+
+A run that isn't interrupted prints and exits as it always did.  The read-only tools (`gpod-ls`, `gpod-extract`) end at the first signal; they leave no partial file behind (`gpod-ls -Q`'s database not yet written and `gpod-extract`'s file in hand are deleted).
+
+### Read-only mounts
+An `iPod` not cleanly unmounted (unplugged while mounted) is often mounted read-only by the kernel the next time, `HFS+` ones in particular, until `fsck` is run on it.  Before doing any work, every tool and mode that writes (`gpod-cp`, `gpod-rm`, `gpod-tag`, `gpod-playlist` but `-l`, `gpod-verify -a`/`-d`/`-c`/`-C`/`-G`) checks that the `iPod` is writable and otherwise exits with status 1:
+```shell
+$ gpod-verify -M /run/media/ray/IPOD -G
+gpod-verify: /run/media/ray/IPOD is mounted read-only (not cleanly unmounted? run fsck)
+```
+(or `cannot write to <iPod>/iPod_Control/iTunes - <reason>` when that directory can't be written).  `gpod-verify` without options still checks the `iPod`, reporting what it finds without writing anything.
+
 ## `gpod` dispatcher
 All tools can be invoked through the `gpod` dispatcher - `gpod <command> [args...]` executes the corresponding `gpod-<command>`:
 ```shell
@@ -445,7 +465,7 @@ iPod total tracks=4  orphaned 0 removed 1 added 1 items
 ```
 `-G`/`--waveforms-generate` only looks after the waveforms of the tracks already on the `iPod`, in its `WaveformDB`: it drops those of tracks no longer in the `iTunesDB` or that aren't music, makes again those that aren't valid, and makes one, as `gpod-cp -G` does, for each music track that has none, reading the track's file on the `iPod` (`-T` threads, 4 by default, at most twice the CPUs).  It doesn't check or hash the tracks and doesn't write the `iTunesDB`, and can't be combined with `-a`/`-d`/`-c`/`-C`.  `-d` drops the waveforms of tracks no longer in the `iTunesDB` (or not music) too.  `-w`/`--waveforms-list` lists the `WaveformDB`, an entry a line (dbid, the record's offset and size, its state, bars, height, duration, the track's file), and checks each entry, writing nothing: `INVALID` for a broken record, a duration off the track's, or a track that isn't music, `ORPHAN` for a dbid no longer in the `iTunesDB`.
 
-`-G`, and `-c`/`-C` making the tracks' checksums (kept in the `iTunesDB`), save as they go: every `-n` tracks done (default 100) the whole `WaveformDB`, or the `iTunesDB`, is written, and again at the end.  Ctrl-C finishes the tracks in hand and saves all that was done (a second Ctrl-C quits at once); a run killed or cut off loses fewer than `-n` tracks.  Run again, `-G` and `-c` only do the tracks still without a waveform or a checksum.
+`-G`, and `-c`/`-C` making the tracks' checksums (kept in the `iTunesDB`), save as they go: every `-n` tracks done (default 100) the whole `WaveformDB`, or the `iTunesDB`, is written, and again at the end.  Ctrl-C finishes the tracks in hand and saves all that was done (a second Ctrl-C quits at once, see [Stopping with a signal](#stopping-with-a-signal)); a run killed or cut off loses fewer than `-n` tracks.  Run again, `-G` and `-c` only do the tracks still without a waveform or a checksum.
 ```shell
 $ gpod-verify -M /run/media/ray/IPOD -G
 waveform: deleted dbid 0x8ea23e07b9c0a82d

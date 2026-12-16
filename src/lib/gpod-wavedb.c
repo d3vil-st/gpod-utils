@@ -12,6 +12,7 @@
 
 
 #include "gpod-wavedb.h"
+#include "gpod-signal.h"
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -367,6 +368,7 @@ static int  _write_file(struct gpod_wavedb* db_, const guint8* buf_, size_t len_
 {
     char*  tmp = g_strconcat(db_->path, ".tmp", NULL);
     int  err = 0;
+    gpod_tmpfile_add(tmp);  // a signal ending the process mid-write leaves none
     const int  fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         err = errno;
@@ -386,6 +388,7 @@ static int  _write_file(struct gpod_wavedb* db_, const guint8* buf_, size_t len_
             g_unlink(tmp);
         }
     }
+    gpod_tmpfile_remove(tmp);
     g_free(tmp);
 
     if (!err) {

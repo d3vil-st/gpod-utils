@@ -5,25 +5,31 @@
 # entry), gpod-verify -w/-G/-d, gpod-rm, and a file that isn't a v2 WaveformDB
 # counting as empty.  Then gpod-verify -G and -c saving every -n tracks, a run
 # killed or stopped (SIGINT) keeping what was saved, and a rerun doing only the
-# rest.
+# rest.  Then the tools stopped by a signal (gpod-cp, gpod-rm, gpod-tag,
+# gpod-playlist): what was done written, the stopped: line, exit 130, no
+# temporary file left; and every tool that writes refusing an iPod mounted
+# read-only.
 #
-# Needs the ffmpeg command (for test audio) and python3 (to read the files);
-# skipped without them.  Never touches a real iPod: every tool gets -M.
+# Needs the ffmpeg command (for test audio), python3 (to read the files) and
+# stdbuf (coreutils, to follow a run's output); skipped without them.  Never
+# touches a real iPod: every tool gets -M.
 
 srcdir=$(cd "$(dirname "$0")" && pwd)
 bin=${GPOD_TEST_BIN:-$srcdir}
 
 command -v ffmpeg >/dev/null 2>&1 || { echo "SKIP: no ffmpeg command"; exit 77; }
 command -v python3 >/dev/null 2>&1 || { echo "SKIP: no python3"; exit 77; }
-for t in gpod-cp gpod-rm gpod-verify; do
+command -v stdbuf >/dev/null 2>&1 || { echo "SKIP: no stdbuf"; exit 77; }
+for t in gpod-cp gpod-rm gpod-verify gpod-ls gpod-tag gpod-playlist; do
     [ -x "$bin/$t" ] || { echo "SKIP: no $bin/$t"; exit 77; }
 done
 
 M=$(mktemp -d "${TMPDIR:-/tmp}/test-wavedb-tools.XXXXXX") || exit 99
 A=$(mktemp -d "${TMPDIR:-/tmp}/test-wavedb-audio.XXXXXX") || exit 99
 M2=$(mktemp -d "${TMPDIR:-/tmp}/test-wavedb-resume.XXXXXX") || exit 99
+M3=$(mktemp -d "${TMPDIR:-/tmp}/test-stop.XXXXXX") || exit 99
 pid=
-trap '[ -n "$pid" ] && kill -9 $pid 2>/dev/null; rm -rf "$M" "$A" "$M2"' EXIT
+trap '[ -n "$pid" ] && kill -9 $pid 2>/dev/null; chmod -R u+w "$M3" 2>/dev/null; rm -rf "$M" "$A" "$M2" "$M3"' EXIT
 # a tool without -M would go here, not to a real iPod
 IPOD_MOUNT_POINT=$M/none
 export IPOD_MOUNT_POINT
@@ -182,7 +188,7 @@ fifo_off() { rm -f "$held"; mv "$A/held" "$held"; }
 fifo_release() {
     python3 -I -c 'import os, sys
 try: os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK))
-except OSError: pass' "$held"
+except OSError: pass' "${1:-$held}"
 }
 # waitfor <seconds> <command...>: until the command succeeds; 1 if it never did
 waitfor() {
@@ -193,15 +199,22 @@ waitfor() {
     done
 }
 # bg <output file> <options...>: gpod-verify on the second iPod in the
-# background, as $pid; finish waits for it (killing it after 30s), killed
-# kills it
+# background, as $pid; finish waits for it (killing it after 30s), its exit
+# status in $st; killed kills it
 bg() { f=$1; shift; "$bin/gpod-verify" -M "$M2" "$@" >"$f" 2>&1 & pid=$!; }
 finish() {
     ( sleep 30; kill -9 "$pid" ) >/dev/null 2>&1 &
     wd=$!
     wait "$pid" 2>/dev/null
+    st=$?
     kill "$wd" 2>/dev/null
     pid=
+}
+# stopped <what> <done> <total> <output>: exit status 130, and the stopped:
+# line the output's last
+stopped() {
+    [ "$st" -eq 130 ] && ok "$1: exit 130" || fail "$1: exit $st, not 130"
+    expect "$1: the stopped: line, last" "^stopped: interrupted by signal, $2 of $3 done, saved$" "$(printf '%s\n' "$4" | tail -n 1)"
 }
 killed() { kill -9 "$pid"; wait "$pid" 2>/dev/null; pid=; }
 
@@ -255,6 +268,10 @@ out=$(cat "$A/out")
 expect "gpod-verify -G stopped: says so" "stopping: finishing the tracks in hand" "$out"
 expect "gpod-verify -G stopped: the FIFO skipped" "waveforms: 7 written, 0 unchanged, 1 skipped, 0 deleted" "$out"
 expect "gpod-verify -G stopped: the 7 saved" "^7 3$" "$(wavedb "$M2")"
+stopped "gpod-verify -G stopped" 8 8 "$out"
+[ ! -e "$M2/iPod_Control/Waveforms/WaveformDB.tmp" ] && ok "gpod-verify -G stopped: no WaveformDB.tmp left" || fail "gpod-verify -G stopped: WaveformDB.tmp left"
+out=$("$bin/gpod-verify" -M "$M2" -w 2>&1)
+expect "gpod-verify -G stopped: the WaveformDB valid" "waveforms: 7 entries, 7 ok, 0 invalid, 0 orphaned; 1 of 8 tracks without one" "$out"
 fifo_off
 out=$("$bin/gpod-verify" -M "$M2" -G -n 3 -T 2 2>&1)
 expect "gpod-verify -G after a stop: only the last made" "waveforms: 1 written, 7 unchanged, 0 skipped, 0 deleted" "$out"
@@ -287,6 +304,7 @@ out=$(cat "$A/out")
 expect "gpod-verify -c stopped: the iTunesDB written" "sync'ing iPod" "$out"
 expect "gpod-verify -c stopped: says so" "checksumed 8 (.*) -- interrupted" "$out"
 expect "gpod-verify -c stopped: the 7 saved" "^7$" "$(cksums count)"
+stopped "gpod-verify -c stopped" 8 8 "$out"
 fifo_off
 out=$("$bin/gpod-verify" -M "$M2" -c -n 3 -T 2 2>&1)
 expect "gpod-verify -c after a stop: only the last" "checksuming 1 tracks over 2 threads" "$out"
@@ -295,6 +313,174 @@ expect "gpod-verify -c after a stop: 8 checksums" "^8$" "$(cksums count)"
 # the iTunesDB the saves wrote still has every track where it is
 out=$("$bin/gpod-verify" -M "$M2" 2>&1)
 expect "gpod-verify after the saves: all 8 tracks found" "total tracks=8  orphaned 0 .*removed 0 " "$out"
+
+# 9. gpod-cp stopped (SIGINT): the tracks done are in the iTunesDB and the
+# WaveformDB, the rest skipped, the stopped: line last, exit 130, and no
+# temporary file left (FLAC: each is transcoded through one in $TMPDIR).  -T 1
+# and the 4th file a FIFO nobody writes: the thread waits in its open, after 3.
+# Its output line buffered (stdbuf), to see how far it got.
+T=$M3/tmp
+mkdir -p "$T" "$A/c" "$M3/ipod" || exit 99
+for i in 1 2 3 4 5 6 7 8; do
+    ffmpeg -nostdin -v error -y -f lavfi -i "sine=frequency=$((300 + i * 50)):duration=3" -ac 2 -c:a flac \
+        -metadata title="C$i" -metadata artist="Test" -metadata album="Stops" "$A/c/c$i.flac" || exit 99
+done
+mv "$A/c/c4.flac" "$A/c4.held" && mkfifo "$A/c/c4.flac"
+"$bin/gpod-cp" -M "$M3/ipod" -I >/dev/null 2>&1 || fail "gpod-cp -I: no fake iPod"
+lock_before=$( [ -e /tmp/.gpod-cp.pid ] && echo yes )
+
+# tracks <iPod>: how many the iTunesDB has, as gpod-ls reads it
+tracks() {
+    "$bin/gpod-ls" -M "$1" 2>/dev/null | python3 -I -c 'import json, sys
+d = json.load(sys.stdin)
+print(sum(len(p.get("tracks", [])) for p in d["ipod_data"]["playlists"]["items"] if p.get("type") == "master"))'
+}
+# ids <iPod>: the tracks' ids, one a line
+ids() {
+    "$bin/gpod-ls" -M "$1" 2>/dev/null | python3 -I -c 'import json, sys
+d = json.load(sys.stdin)
+for p in d["ipod_data"]["playlists"]["items"]:
+    if p.get("type") == "master":
+        for t in p.get("tracks", []):
+            print(t["id"])'
+}
+
+TMPDIR=$T stdbuf -oL "$bin/gpod-cp" -M "$M3/ipod" -T 1 -G "$A"/c/c1.flac "$A"/c/c2.flac "$A"/c/c3.flac "$A"/c/c4.flac \
+    "$A"/c/c5.flac "$A"/c/c6.flac "$A"/c/c7.flac "$A"/c/c8.flac >"$A/out" 2>&1 &
+pid=$!
+waitfor 60 grep -q "^\[  3/8\]" "$A/out" || fail "gpod-cp: the 3rd track never done"
+sleep 1  # on to the 4th: waiting in its open
+kill -INT "$pid"
+fifo_release "$A/c/c4.flac"
+finish
+out=$(cat "$A/out")
+expect "gpod-cp stopped: says so" "stopping: finishing the tracks in hand" "$out"
+expect "gpod-cp stopped: the one in hand finished" "^\[  4/8\]  .*c4.flac -> { } track err" "$out"
+expect "gpod-cp stopped: the summary" "3/8 items .* -- user terminated, 5 items ignored" "$out"
+expect "gpod-cp stopped: the waveforms" "waveforms: 3 written, 0 unchanged, 0 skipped, 0 deleted" "$out"
+stopped "gpod-cp stopped" 4 8 "$out"
+printf '%s\n' "$out" | grep -q "^\[  [5-8]/8\]" && fail "gpod-cp stopped: a track after the stop done" || ok "gpod-cp stopped: none after the stop"
+expect "gpod-cp stopped: the iTunesDB, read by gpod-ls, has the 3" "^3$" "$(tracks "$M3/ipod")"
+[ "$(find "$M3/ipod/iPod_Control/Music" -type f | wc -l)" -eq 3 ] && ok "gpod-cp stopped: 3 files on the iPod" || fail "gpod-cp stopped: not 3 files on the iPod"
+out=$("$bin/gpod-verify" -M "$M3/ipod" -w 2>&1)
+expect "gpod-cp stopped: the WaveformDB valid" "waveforms: 3 entries, 3 ok, 0 invalid, 0 orphaned; 0 of 3 tracks without one" "$out"
+[ -z "$(ls -A "$T")" ] && ok "gpod-cp stopped: no transcoding temporary file left" || fail "gpod-cp stopped: left in TMPDIR: $(ls -A "$T")"
+[ ! -e "$M3/ipod/iPod_Control/Waveforms/WaveformDB.tmp" ] && ok "gpod-cp stopped: no WaveformDB.tmp left" || fail "gpod-cp stopped: WaveformDB.tmp left"
+[ -n "$lock_before" ] || { [ ! -e /tmp/.gpod-cp.pid ] && ok "gpod-cp stopped: its lock file gone" || fail "gpod-cp stopped: /tmp/.gpod-cp.pid left"; }
+
+# a second signal quits at once: no stopped: line, the lock file and temporary
+# files gone, the iTunesDB as it was; the FIFO first, so nothing is done
+cp "$M3/ipod/iPod_Control/iTunes/iTunesDB" "$A/itdb.before"
+TMPDIR=$T stdbuf -oL "$bin/gpod-cp" -M "$M3/ipod" -T 1 "$A"/c/c4.flac "$A"/c/c5.flac >"$A/out" 2>&1 &
+pid=$!
+waitfor 30 grep -q "^processing 2 tracks" "$A/out" || fail "gpod-cp: never started"
+sleep 1
+kill -INT "$pid"
+sleep 0.5
+kill -INT "$pid"
+finish
+fifo_release "$A/c/c4.flac"
+out=$(cat "$A/out")
+expect "gpod-cp, a second signal: says so" "stopped at once" "$out"
+printf '%s\n' "$out" | grep -q "^stopped:" && fail "gpod-cp, a second signal: a stopped: line" || ok "gpod-cp, a second signal: no stopped: line"
+[ -n "$lock_before" ] || { [ ! -e /tmp/.gpod-cp.pid ] && ok "gpod-cp, a second signal: its lock file gone" || fail "gpod-cp, a second signal: /tmp/.gpod-cp.pid left"; }
+[ -z "$(ls -A "$T")" ] && ok "gpod-cp, a second signal: no temporary file left" || fail "gpod-cp, a second signal: left in TMPDIR: $(ls -A "$T")"
+cmp -s "$M3/ipod/iPod_Control/iTunes/iTunesDB" "$A/itdb.before" && ok "gpod-cp, a second signal: the iTunesDB as it was" || fail "gpod-cp, a second signal: the iTunesDB changed"
+rm -f "$A/c/c4.flac"; mv "$A/c4.held" "$A/c/c4.flac"
+
+# 10. gpod-rm -i stopped at its first question: the track in hand (answered
+# yes) removed and written, the 2 others kept
+set -- $(ids "$M3/ipod")
+mkfifo "$A/answers"
+stdbuf -o0 "$bin/gpod-rm" -M "$M3/ipod" -i "$1" "$2" "$3" <"$A/answers" >"$A/out" 2>&1 &
+pid=$!
+exec 3>"$A/answers"
+waitfor 30 grep -q "y/N" "$A/out" || fail "gpod-rm -i: no question"
+kill -INT "$pid"
+echo y >&3
+exec 3>&-
+finish
+out=$(cat "$A/out")
+expect "gpod-rm stopped: the summary" "removed 1/1 items" "$out"
+stopped "gpod-rm stopped" 1 3 "$out"
+expect "gpod-rm stopped: 2 tracks left" "^2$" "$(tracks "$M3/ipod")"
+out=$("$bin/gpod-verify" -M "$M3/ipod" -w 2>&1)
+expect "gpod-rm stopped: its waveform dropped" "waveforms: 2 entries, 2 ok, 0 invalid, 0 orphaned; 0 of 2 tracks without one" "$out"
+
+# 11. gpod-tag and gpod-playlist -a stopped before their first track: the
+# iTunesDB a FIFO, the signal sent while they wait to read it
+DB=$M3/ipod/iPod_Control/iTunes/iTunesDB
+cp "$DB" "$A/itdb.real"
+fifo_db() {  # fifo_db <output file> <tool> <options...>
+    f=$1; shift
+    rm -f "$DB" && mkfifo "$DB"
+    "$@" >"$f" 2>&1 &
+    pid=$!
+    sleep 1
+    kill -INT "$pid"
+    cat "$A/itdb.real" >"$DB"
+    finish
+    rm -f "$DB"; cp "$A/itdb.real" "$DB"
+}
+set -- $(ids "$M3/ipod")
+fifo_db "$A/out" "$bin/gpod-tag" -M "$M3/ipod" -r 5 "$1" "$2"
+stopped "gpod-tag stopped" 0 2 "$(cat "$A/out")"
+"$bin/gpod-playlist" -M "$M3/ipod" -c Stops >/dev/null 2>&1
+cp "$DB" "$A/itdb.real"
+fifo_db "$A/out" "$bin/gpod-playlist" -M "$M3/ipod" -p Stops -a "$1" "$2"
+stopped "gpod-playlist -a stopped" 0 2 "$(cat "$A/out")"
+expect "gpod-tag/gpod-playlist stopped: the iTunesDB still read" "^2$" "$(tracks "$M3/ipod")"
+
+# 12. an iPod mounted read-only: every tool that writes stops before any work,
+# exit 1; a check alone (gpod-verify) still reports.  A read-only bind mount in
+# a user namespace (unshare), else a directory without write permission (not
+# as root): what the tools check first is the mount (statvfs), then that the
+# iTunesDB's directory can be written.
+cp "$DB" "$A/itdb.before"
+# readonly <what> <tool> <options...>: refused, nothing written
+readonly_refused() {
+    what=$1; shift
+    out=$($ro "$@" 2>&1)
+    rst=$?
+    [ "$rst" -eq 1 ] && ok "$what: exit 1" || fail "$what: exit $rst, not 1: $out"
+    expect "$what: says why" "$romsg" "$out"
+    printf '%s\n' "$out" | grep -q "^\[ *1/" && fail "$what: work done" || :
+}
+ro_mount() {  # ro_mount <iPod> <command...>: the command with the iPod mounted read-only
+    d=$1; shift
+    unshare -rm sh -c 'mount --bind "$1" "$1" && mount -o remount,bind,ro "$1" && shift && exec "$@"' sh "$d" "$@"
+}
+romodes=
+if unshare -rm sh -c 'mount --bind "$1" "$1" && mount -o remount,bind,ro "$1" && ! touch "$1/x"' sh "$M3/ipod" 2>/dev/null; then
+    romodes="mount"
+else
+    echo "# no read-only bind mount (unshare): that case not tested"
+fi
+[ "$(id -u)" -ne 0 ] && romodes="$romodes perm" || echo "# root: the write permission case not tested"
+for mode in $romodes; do
+    if [ "$mode" = mount ]; then
+        ro="ro_mount $M3/ipod"; romsg="gpod-.*: $M3/ipod is mounted read-only (not cleanly unmounted? run fsck)"
+    else
+        ro=; romsg="gpod-.*: cannot write to $M3/ipod/iPod_Control/iTunes - Permission denied"
+        chmod a-w "$M3/ipod/iPod_Control/iTunes"
+    fi
+    readonly_refused "read-only ($mode): gpod-cp" "$bin/gpod-cp" -M "$M3/ipod" "$A/c/c5.flac"
+    readonly_refused "read-only ($mode): gpod-rm" "$bin/gpod-rm" -M "$M3/ipod" "$1"
+    readonly_refused "read-only ($mode): gpod-tag" "$bin/gpod-tag" -M "$M3/ipod" -r 1 "$1"
+    readonly_refused "read-only ($mode): gpod-playlist -c" "$bin/gpod-playlist" -M "$M3/ipod" -c Nope
+    for o in -a -d -c -C -G; do
+        readonly_refused "read-only ($mode): gpod-verify $o" "$bin/gpod-verify" -M "$M3/ipod" $o
+    done
+    out=$($ro "$bin/gpod-verify" -M "$M3/ipod" 2>&1)
+    [ $? -eq 0 ] && ok "read-only ($mode): gpod-verify, a check alone, runs" || fail "read-only ($mode): gpod-verify check failed: $out"
+    expect "read-only ($mode): gpod-verify, a check alone, writes nothing" "iPod read-only, DB updates NOT made" "$out"
+    out=$($ro "$bin/gpod-verify" -M "$M3/ipod" -w 2>&1)
+    expect "read-only ($mode): gpod-verify -w lists" "waveforms: 2 entries, 2 ok" "$out"
+    out=$($ro "$bin/gpod-playlist" -M "$M3/ipod" -l 2>&1)
+    expect "read-only ($mode): gpod-playlist -l lists" "Stops" "$out"
+    chmod u+w "$M3/ipod/iPod_Control/iTunes"
+done
+cmp -s "$DB" "$A/itdb.before" && ok "read-only: the iTunesDB unchanged" || fail "read-only: the iTunesDB changed"
 
 [ "$fails" -eq 0 ] && echo "all passed" || echo "$fails failed"
 [ "$fails" -eq 0 ]
