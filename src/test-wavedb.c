@@ -369,7 +369,9 @@ static void  test_empty(void)
     _rm_mnt(mnt);
 }
 
-// a file that isn't a v2 database counts as empty, and the next write replaces it
+/* a file that isn't a v2 database counts as empty, as a missing one does: it
+ * is left as it is until something changes, then the write replaces it
+ */
 static void  _rejected(const GByteArray* file_, const char* warn_has_)
 {
     char*  mnt = _mnt();
@@ -384,19 +386,38 @@ static void  _rejected(const GByteArray* file_, const char* warn_has_)
     g_assert_nonnull(strstr(warn, warn_has_));
     g_assert_cmpuint(gpod_wavedb_count(db), ==, 0);
     g_assert_cmpuint(gpod_wavedb_generation(db), ==, 0);
-    g_assert_true(gpod_wavedb_dirty(db));
+    g_assert_false(gpod_wavedb_dirty(db));
 
+    // nothing changed: nothing written
+    g_assert_cmpint(gpod_wavedb_commit(db, NULL), ==, 0);
+    gsize  len = 0;
+    guint8*  f = _get_file(mnt, GPOD_WAVEDB_FILE, &len);
+    g_assert_cmpmem(f, len, file_->data, file_->len);
+    g_free(f);
+
+    // the next write replaces it: a v2 file, generation 1
+    size_t  n;
+    guint8*  r = _record(3, &n);
+    g_assert_cmpint(gpod_wavedb_put(db, DBID_A, r, n), ==, 0);
     g_assert_cmpint(gpod_wavedb_commit(db, NULL), ==, 0);
     g_assert_cmpuint(gpod_wavedb_generation(db), ==, 1);
     gpod_wavedb_close(db);
 
-    gsize  len = 0;
-    guint8*  f = _get_file(mnt, GPOD_WAVEDB_FILE, &len);
-    g_assert_cmpuint(len, ==, 32);
+    f = _get_file(mnt, GPOD_WAVEDB_FILE, &len);
+    g_assert_cmpuint(len, ==, 32 + 16 + n);
     g_assert_cmpuint(f[12], ==, 2);
+    g_assert_cmpuint(f[16], ==, 1);
     g_assert_cmpuint(f[24], ==, 1);
     g_free(f);
+
     g_free(warn);
+    db = gpod_wavedb_open(mnt, &warn);
+    g_assert_null(warn);
+    g_assert_cmpuint(gpod_wavedb_count(db), ==, 1);
+    g_assert_nonnull(gpod_wavedb_find(db, DBID_A));
+    gpod_wavedb_close(db);
+
+    g_free(r);
     _rm_mnt(mnt);
 }
 
@@ -405,8 +426,8 @@ static void  test_bad_version(void)
     GByteArray*  ex = _example();
     ex->data[12] = 3;
     _rejected(ex, "version 3, not 2");
-    ex->data[12] = 1;
-    _rejected(ex, "version 1, not 2");
+    ex->data[12] = 0;
+    _rejected(ex, "version 0, not 2");
     g_byte_array_free(ex, TRUE);
 }
 
@@ -510,61 +531,6 @@ static void  test_put_rejects(void)
     _rm_mnt(mnt);
 }
 
-static void  test_v1_leftovers(void)
-{
-    char*  mnt = _mnt();
-
-    // a v1 index (64 byte mhwd, version 1), its data files, and files not v1's
-    guint8  v1[64] = { 'm', 'h', 'w', 'd', 64, 0, 0, 0, 64, 0, 0, 0, 1, 0, 0, 0 };
-    v1[24] = 9;  // generation
-    _put_file(mnt, GPOD_WAVEDB_FILE, v1, sizeof(v1));
-    const guint8  junk[216] = { 0 };
-    _put_file(mnt, "W1.wvd", junk, sizeof(junk));
-    _put_file(mnt, "W12.wvd", junk, sizeof(junk));
-    _put_file(mnt, "W1.wvd.bak", junk, 1);
-    _put_file(mnt, "Wx.wvd", junk, 1);
-    _put_file(mnt, "notes.txt", junk, 1);
-
-    char*  warn = NULL;
-    struct gpod_wavedb*  db = gpod_wavedb_open(mnt, &warn);
-    g_assert_nonnull(warn);
-    g_assert_nonnull(strstr(warn, "version 1, not 2"));
-    g_assert_cmpuint(gpod_wavedb_count(db), ==, 0);
-    g_assert_true(gpod_wavedb_dirty(db));
-
-    size_t  n;
-    guint8*  r = _record(3, &n);
-    g_assert_cmpint(gpod_wavedb_put(db, DBID_A, r, n), ==, 0);
-    g_assert_cmpint(gpod_wavedb_commit(db, NULL), ==, 0);
-    g_assert_cmpuint(gpod_wavedb_generation(db), ==, 1);   // v1's doesn't count
-    gpod_wavedb_close(db);
-
-    g_assert_false(_there(mnt, "W1.wvd"));
-    g_assert_false(_there(mnt, "W12.wvd"));
-    g_assert_true(_there(mnt, "W1.wvd.bak"));
-    g_assert_true(_there(mnt, "Wx.wvd"));
-    g_assert_true(_there(mnt, "notes.txt"));
-
-    db = gpod_wavedb_open(mnt, &warn);
-    g_assert_null(warn);
-    g_assert_cmpuint(gpod_wavedb_count(db), ==, 1);
-    gpod_wavedb_close(db);
-
-    // v1 data files alone, a v2 database there: the next write still goes
-    _put_file(mnt, "W3.wvd", junk, sizeof(junk));
-    db = gpod_wavedb_open(mnt, &warn);
-    g_assert_null(warn);
-    g_assert_true(gpod_wavedb_dirty(db));
-    g_assert_cmpint(gpod_wavedb_commit(db, NULL), ==, 0);
-    g_assert_cmpuint(gpod_wavedb_generation(db), ==, 2);
-    g_assert_cmpuint(gpod_wavedb_count(db), ==, 1);
-    gpod_wavedb_close(db);
-    g_assert_false(_there(mnt, "W3.wvd"));
-
-    g_free(r);
-    _rm_mnt(mnt);
-}
-
 static void  test_music_only(void)
 {
     g_assert_true(gpod_wave_music(ITDB_MEDIATYPE_AUDIO));
@@ -606,7 +572,6 @@ int  main(int argc, char* argv[])
     g_test_add_func("/wavedb/broken", test_broken);
     g_test_add_func("/wavedb/bad-record", test_bad_record);
     g_test_add_func("/wavedb/put-rejects", test_put_rejects);
-    g_test_add_func("/wavedb/v1-leftovers", test_v1_leftovers);
     g_test_add_func("/waveform/music-only", test_music_only);
     return g_test_run();
 }

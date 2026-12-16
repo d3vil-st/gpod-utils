@@ -37,10 +37,9 @@ extern "C" {
  *
  * The whole file is built in memory at each write, written to WaveformDB.tmp
  * and renamed over WaveformDB, so the file on disk is always a complete old or
- * new database; generation goes up by one at each write.  A WaveformDB of
- * another version (v1) or one that can't be read counts as empty, and v1's
- * W*.wvd data files are deleted at the next write.  Not thread safe: callers
- * serialise.
+ * new database; generation goes up by one at each write.  A WaveformDB that
+ * isn't a v2 one or can't be read counts as empty, as a missing one does, and
+ * the next write replaces it.  Not thread safe: callers serialise.
  */
 
 #define GPOD_WAVEDB_DIR          "iPod_Control/Waveforms"
@@ -59,14 +58,14 @@ struct gpod_wavedb_entry {
 
 struct gpod_wavedb;
 
-/* The database of the iPod at mountpoint_; empty when there is none, or it is
- * another version or can't be read (*warn_, if given, then says why: g_free
- * it).  Never NULL.
+/* The database of the iPod at mountpoint_; empty when there is none, or it
+ * isn't a v2 WaveformDB or can't be read (*warn_, if given, then says why:
+ * g_free it).  Never NULL.
  */
 struct gpod_wavedb*  gpod_wavedb_open(const char* mountpoint_, char** warn_);
 void  gpod_wavedb_close(struct gpod_wavedb* db_);
 
-// the iPod already has a Waveforms directory (a WaveformDB, or v1's leftovers)
+// the iPod already has a Waveforms directory
 bool  gpod_wavedb_exists(const char* mountpoint_);
 
 guint  gpod_wavedb_count(const struct gpod_wavedb* db_);
@@ -91,15 +90,12 @@ int  gpod_wavedb_put(struct gpod_wavedb* db_, uint64_t dbid_, const guint8* reco
 // drop the track's entry: true if there was one
 bool  gpod_wavedb_drop(struct gpod_wavedb* db_, uint64_t dbid_);
 
-/* there are changes the file on disk doesn't have: entries put or dropped, or
- * what's there is no v2 WaveformDB or v1 left data files
- */
+// there are changes the file on disk doesn't have: entries put or dropped
 bool  gpod_wavedb_dirty(const struct gpod_wavedb* db_);
 
 /* Write the whole file (WaveformDB.tmp, renamed over WaveformDB; an empty
- * database is the header alone), then delete v1's W*.wvd data files.  Nothing
- * to do when nothing changed.  0, or an errno (*err_ then says what: g_free
- * it).
+ * database is the header alone).  Nothing to do when nothing changed.  0, or
+ * an errno (*err_ then says what: g_free it).
  */
 int  gpod_wavedb_commit(struct gpod_wavedb* db_, char** err_);
 

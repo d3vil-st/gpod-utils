@@ -2,7 +2,8 @@
 #
 # WaveformDB v2 through the tools, on a fake iPod (gpod-cp -I) in a temporary
 # directory: gpod-cp -G (music only, never replacing, -r dropping the old
-# entry), gpod-verify -w/-G/-d, gpod-rm, and v1's leftovers going.
+# entry), gpod-verify -w/-G/-d, gpod-rm, and a file that isn't a v2 WaveformDB
+# counting as empty.
 #
 # Needs the ffmpeg command (for test audio) and python3 (to read the files);
 # skipped without them.  Never touches a real iPod: every tool gets -M.
@@ -129,17 +130,16 @@ out=$("$bin/gpod-verify" -M "$M" -G 2>&1)
 expect "gpod-verify -G again: nothing to do" "waveforms: 0 written, 1 unchanged, 0 skipped, 0 deleted" "$out"
 expect "gpod-verify -G again: nothing written" " $gen_before$" "$(wavedb)"
 
-# 6. v1: its WaveformDB counts as empty, its data files go
-python3 -I -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<4s6I", b"mhwd", 64, 64, 1, 0, 0, 3) + bytes(36))' "$W/WaveformDB"
-: > "$W/W1.wvd"
-: > "$W/W2.wvd"
+# 6. a file that isn't a v2 WaveformDB counts as empty; -G makes it anew
+python3 -I -c 'import struct,sys; open(sys.argv[1],"wb").write(struct.pack("<4s7I", b"mhwd", 32, 32, 3, 0, 16, 5, 0))' "$W/WaveformDB"
+cp "$W/WaveformDB" "$A/WaveformDB.v3"
 out=$("$bin/gpod-verify" -M "$M" -w 2>&1)
-expect "gpod-verify -w: v1 counts as empty" "version 1, not 2, counted as empty" "$out"
-[ -e "$W/W1.wvd" ] && ok "gpod-verify -w writes nothing" || fail "gpod-verify -w deleted W1.wvd"
+expect "gpod-verify -w: another version counts as empty" "version 3, not 2, counted as empty" "$out"
+expect "gpod-verify -w: no entries" "waveforms: 0 entries, 0 ok, 0 invalid, 0 orphaned; 1 of 1 tracks without one" "$out"
+cmp -s "$W/WaveformDB" "$A/WaveformDB.v3" && ok "gpod-verify -w writes nothing" || fail "gpod-verify -w changed the WaveformDB"
 out=$("$bin/gpod-verify" -M "$M" -G 2>&1)
-expect "gpod-verify -G over v1: made anew" "waveforms: 1 written, 0 unchanged, 0 skipped, 0 deleted" "$out"
-expect "gpod-verify -G over v1: generation 1" "^1 1$" "$(wavedb)"
-[ ! -e "$W/W1.wvd" ] && [ ! -e "$W/W2.wvd" ] && ok "v1 data files deleted" || fail "v1 data files left"
+expect "gpod-verify -G over another version: made anew" "waveforms: 1 written, 0 unchanged, 0 skipped, 0 deleted" "$out"
+expect "gpod-verify -G over another version: v2, generation 1" "^1 1$" "$(wavedb)"
 
 # 7. gpod-rm drops the entry; gpod-verify -d drops orphans
 out=$("$bin/gpod-verify" -M "$M" -w 2>&1)

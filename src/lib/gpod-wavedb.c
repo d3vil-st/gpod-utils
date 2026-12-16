@@ -162,39 +162,6 @@ static bool  _parse(struct gpod_wavedb* db_, const guint8* buf_, size_t len_, ch
 #undef BAD
 }
 
-// v1's data files: W<n>.wvd
-static bool  _v1_data_file(const char* name_)
-{
-    unsigned  n = 0;
-    int  end = 0;
-    return name_[0] == 'W' && sscanf(name_, "W%u.wvd%n", &n, &end) == 1 && end > 0 && name_[end] == '\0';
-}
-
-// v1's data files in the directory: deleted when rm_, else just counted
-static unsigned  _v1_data_files(const struct gpod_wavedb* db_, bool rm_)
-{
-    unsigned  n = 0;
-    GDir*  d = g_dir_open(db_->dir, 0, NULL);
-    if (d == NULL) {
-        return 0;
-    }
-    const char*  name;
-    while ( (name = g_dir_read_name(d)) )
-    {
-        if (!_v1_data_file(name)) {
-            continue;
-        }
-        ++n;
-        if (rm_) {
-            char*  path = g_build_filename(db_->dir, name, NULL);
-            g_unlink(path);
-            g_free(path);
-        }
-    }
-    g_dir_close(d);
-    return n;
-}
-
 struct gpod_wavedb*  gpod_wavedb_open(const char* mountpoint_, char** warn_)
 {
     struct gpod_wavedb*  db = g_new0(struct gpod_wavedb, 1);
@@ -206,18 +173,12 @@ struct gpod_wavedb*  gpod_wavedb_open(const char* mountpoint_, char** warn_)
         *warn_ = NULL;
     }
 
-    // v1 left these: the next write deletes them
-    db->dirty = _v1_data_files(db, false) > 0;
-
     gchar*  buf = NULL;
     gsize  len = 0;
     GError*  error = NULL;
     if (!g_file_get_contents(db->path, &buf, &len, &error)) {
-        if (!g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
-            db->dirty = true;
-            if (warn_) {
-                *warn_ = g_strdup(error->message);
-            }
+        if (!g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT) && warn_) {
+            *warn_ = g_strdup(error->message);
         }
         g_clear_error(&error);
         return db;
@@ -225,10 +186,9 @@ struct gpod_wavedb*  gpod_wavedb_open(const char* mountpoint_, char** warn_)
 
     char*  why = NULL;
     if (!_parse(db, (const guint8*)buf, len, &why)) {
-        // counts as empty, replaced at the next write
+        // counts as empty, as a missing one does: replaced at the next write
         g_array_set_size(db->entries, 0);
         db->generation = 0;
-        db->dirty = true;
         if (warn_) {
             *warn_ = g_strdup_printf("%s: %s", db->path, why);
         }
@@ -488,7 +448,6 @@ int  gpod_wavedb_commit(struct gpod_wavedb* db_, char** err_)
         ++i;
     }
 
-    _v1_data_files(db_, true);
     db_->dirty = false;
     return 0;
 }
