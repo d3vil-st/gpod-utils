@@ -22,84 +22,86 @@ extern "C" {
 
 #include <glib.h>
 
-/* WaveformDB v1: the seek bar waveforms on the iPod, packed like the artwork
- * (ArtworkDB + .ithmb), as bluewheel's firmware reads them:
+/* WaveformDB v2: the seek bar waveforms on the iPod, as bluewheel's firmware
+ * reads them, in one file:
  *
- *   iPod_Control/Waveforms/WaveformDB   the index
- *   iPod_Control/Waveforms/Wn.wvd       data: fixed-size slots of NTWV v1 records
+ *   iPod_Control/Waveforms/WaveformDB
  *
- * The index, all little-endian Apple style mh** chunks (tag, u32 header_len):
- *   mhwd (64)  total_len, version 1, file_count, entry_count, generation
- *   mhwf (16)  per data file: u16 file_no (n of Wn.wvd), u32 slot_size (12 + bars)
- *   mhwi (32)  per track, sorted by dbid, unique: u64 dbid (the iTunesDB's),
- *              u32 path_key, u16 file_no, u32 slot
+ * all little-endian, three parts with nothing between them:
+ *   header (32)  "mhwd", u32 header_len 32, u32 total_len, u32 version 2,
+ *                u32 entry_count, u32 entry_size 16, u32 generation, u32 0
+ *   index        entry_count entries of entry_size bytes, sorted by dbid,
+ *                unique: u64 dbid (the iTunesDB's), u32 offset of the record
+ *                from the start of the file, u16 size, u16 0
+ *   records      NTWV v1 records (gpod-waveform.h), packed, in index order
  *
- * Writes are copy on write: new records go into slots the index on disk doesn't
- * use, the data is flushed, then the whole index is written to WaveformDB.tmp
- * and renamed over WaveformDB; only then are the slots it no longer uses
- * zeroed.  Not thread safe: callers serialise.
+ * The whole file is built in memory at each write, written to WaveformDB.tmp
+ * and renamed over WaveformDB, so the file on disk is always a complete old or
+ * new database; generation goes up by one at each write.  A WaveformDB of
+ * another version (v1) or one that can't be read counts as empty, and v1's
+ * W*.wvd data files are deleted at the next write.  Not thread safe: callers
+ * serialise.
  */
 
-#define GPOD_WAVEDB_DIR      "iPod_Control/Waveforms"
-#define GPOD_WAVEDB_INDEX    "WaveformDB"
-#define GPOD_WAVEDB_VERSION  1
+#define GPOD_WAVEDB_DIR          "iPod_Control/Waveforms"
+#define GPOD_WAVEDB_FILE         "WaveformDB"
+#define GPOD_WAVEDB_VERSION      2
+#define GPOD_WAVEDB_HEADER_LEN   32
+#define GPOD_WAVEDB_ENTRY_SIZE   16
 #define GPOD_WAVEDB_MAX_ENTRIES  65535
 #define GPOD_WAVEDB_MAX_BARS     512
 
 struct gpod_wavedb_entry {
     uint64_t  dbid;
-    uint32_t  path_key;
-    uint16_t  file_no;
-    uint32_t  slot;
+    uint32_t  offset;  // of its record in the file last read or written, 0 for one not written yet
+    uint16_t  size;    // of its record: 12 + bars
 };
 
 struct gpod_wavedb;
 
-/* The database of the iPod at mountpoint_; empty when there is none or it
- * can't be read (*warn_, if given, then says why: g_free it).  Never NULL.
+/* The database of the iPod at mountpoint_; empty when there is none, or it is
+ * another version or can't be read (*warn_, if given, then says why: g_free
+ * it).  Never NULL.
  */
 struct gpod_wavedb*  gpod_wavedb_open(const char* mountpoint_, char** warn_);
 void  gpod_wavedb_close(struct gpod_wavedb* db_);
 
-// the iPod already has a WaveformDB (or a Waveforms directory)
+// the iPod already has a Waveforms directory (a WaveformDB, or v1's leftovers)
 bool  gpod_wavedb_exists(const char* mountpoint_);
 
 guint  gpod_wavedb_count(const struct gpod_wavedb* db_);
-// entries in dbid order; valid until the next change
-const struct gpod_wavedb_entry*  gpod_wavedb_entries(const struct gpod_wavedb* db_);
+// the i-th entry in dbid order; valid until the next change
+const struct gpod_wavedb_entry*  gpod_wavedb_at(const struct gpod_wavedb* db_, guint i_);
 const struct gpod_wavedb_entry*  gpod_wavedb_find(const struct gpod_wavedb* db_, uint64_t dbid_);
-// slot size of a data file, 0 if the index doesn't list it
-uint32_t  gpod_wavedb_slot_size(const struct gpod_wavedb* db_, uint16_t file_no_);
+// of the file last read or written, 0 for none
+uint32_t  gpod_wavedb_generation(const struct gpod_wavedb* db_);
 
-/* The record an entry points at (g_free it), NULL if it can't be read or isn't
- * a valid NTWV v1 record filling its slot (*why_, if given, says what: static)
+/* The record of an entry (n_ bytes, valid until the next change), NULL if it
+ * lies outside the file or isn't a valid NTWV v1 record (*why_, if given, says
+ * what: static)
  */
-guint8*  gpod_wavedb_read(struct gpod_wavedb* db_, const struct gpod_wavedb_entry* e_, size_t* n_, const char** why_);
+const guint8*  gpod_wavedb_record(const struct gpod_wavedb* db_, const struct gpod_wavedb_entry* e_, size_t* n_, const char** why_);
 
 /* Add or replace the track's record (an NTWV v1 record of 12 + bars bytes,
- * bars <= 512): written to a free slot now, in the index at the next commit.
- * 0, or an errno.
+ * bars <= 512, each bar 1..half_height), in the file at the next commit.  0,
+ * or EINVAL, ENOSPC (65535 entries already).
  */
-int  gpod_wavedb_put(struct gpod_wavedb* db_, uint64_t dbid_, const char* ipod_path_, const guint8* record_, size_t n_);
-
-// keep an entry's path_key in step with the track's file; true if it changed
-bool  gpod_wavedb_set_path(struct gpod_wavedb* db_, uint64_t dbid_, const char* ipod_path_);
+int  gpod_wavedb_put(struct gpod_wavedb* db_, uint64_t dbid_, const guint8* record_, size_t n_);
 
 // drop the track's entry: true if there was one
 bool  gpod_wavedb_drop(struct gpod_wavedb* db_, uint64_t dbid_);
 
-// there are changes the index on disk doesn't have
+/* there are changes the file on disk doesn't have: entries put or dropped, or
+ * what's there is no v2 WaveformDB or v1 left data files
+ */
 bool  gpod_wavedb_dirty(const struct gpod_wavedb* db_);
 
-/* Flush the data, write the index (WaveformDB.tmp renamed over WaveformDB),
- * then free the slots it no longer uses and delete data files it doesn't list.
- * Repacks a data file more than a quarter free when compact_.  Nothing to do
- * when nothing changed.  0, or an errno (*err_ then says what: g_free it).
+/* Write the whole file (WaveformDB.tmp, renamed over WaveformDB; an empty
+ * database is the header alone), then delete v1's W*.wvd data files.  Nothing
+ * to do when nothing changed.  0, or an errno (*err_ then says what: g_free
+ * it).
  */
-int  gpod_wavedb_commit(struct gpod_wavedb* db_, bool compact_, char** err_);
-
-// bluewheel's key for a track's file: FNV-1a over "Fxx/name", lowercased
-uint32_t  gpod_wavedb_path_key(const char* ipod_path_);
+int  gpod_wavedb_commit(struct gpod_wavedb* db_, char** err_);
 
 #ifdef __cplusplus
 }

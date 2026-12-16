@@ -24,7 +24,7 @@ extern "C" {
 #include <gpod/itdb.h>
 
 /* Seek bar waveforms, for firmware that draws them on Now Playing.  They are
- * kept in the iPod's WaveformDB (gpod-wavedb.h).
+ * kept in the iPod's WaveformDB (gpod-wavedb.h), for music tracks only.
  *
  * A record is "NTWV" version 1, all little-endian:
  *   0  char[4]  "NTWV"
@@ -53,6 +53,16 @@ struct gpod_wave_stats {
 guint8*  gpod_wave_from_levels(const double* levels_, size_t n_, uint32_t duration_ms_, size_t* size_);
 
 #define GPOD_WAVE_MAX_BARS  512   // bluewheel's limit
+
+/* Waveforms are for music only, as the firmware draws them: a track whose
+ * mediatype has ITDB_MEDIATYPE_AUDIO and none of these (movie, podcast,
+ * audiobook, music video, TV show, ringtone, rental, iTunes extra, memo,
+ * iTunes U, ePub book).  Everything else gets no entry: the firmware shows the
+ * stock bar for it.
+ */
+#define GPOD_WAVE_NOT_MUSIC  (0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x4000 | 0x8000 | 0x10000 | 0x100000 | 0x200000 | 0x400000)
+
+bool  gpod_wave_music(guint32 mediatype_);
 
 /* NULL if data_ is an NTWV v1 record (header, 12 + bars bytes, bars <= 512)
  * whose duration is within max(2 s, 2 %) of the track's; else why not, in why_
