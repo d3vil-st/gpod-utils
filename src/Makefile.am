@@ -14,7 +14,9 @@ AM_LDFLAGS = $(GPOD_UTILS_LDFLAGS) $(GLIB_LIBS) $(GPOD_LIBS)
 GPOD_OPT=
 bin_PROGRAMS = $(GPOD_OPT) gpod-ls gpod-rm gpod-tag gpod-playlist gpod-hashsum
 dist_bin_SCRIPTS = gpod
-check_PROGRAMS = test-ff-xcode test-init-ipod test-gpool
+check_PROGRAMS = test-ff-xcode test-init-ipod test-gpool test-wavedb
+TESTS = test-wavedb test-wavedb-tools.sh
+EXTRA_DIST = test-wavedb-tools.sh
 
 # using git version instead of the am values in config.h
 # gpod-tag/gpod-playlist never hash or decode audio: keep $(FFMPEG_LIBS) off them
@@ -59,6 +61,9 @@ test_ff_xcode_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GLIB_LIBS) $(FFMPEG_LI
 
 test_init_ipod_SOURCES = test-init-ipod.c 
 test_init_ipod_LDADD = $(AM_LDFLAGS) $(GPOD_LIBS) $(GLIB_LIBS)
+
+test_wavedb_SOURCES = test-wavedb.c
+test_wavedb_LDADD = lib/libgpod-utils.a $(AM_LDFLAGS) $(GLIB_LIBS) -lm
 
 test_gpool_SOURCES = test-gpool.c 
 test_gpool_LDADD = $(GLIB_LIBS)

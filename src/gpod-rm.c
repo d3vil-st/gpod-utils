@@ -481,7 +481,7 @@ main (int argc, char *argv[])
         else if (wavedb) {
             // only once the tracks are out of the iTunesDB
             char*  err = NULL;
-            if (gpod_wavedb_commit(wavedb, false, &err)) {
+            if (gpod_wavedb_commit(wavedb, &err)) {
                 g_printerr("failed to write the WaveformDB - %s\n", err);
             }
             g_free(err);

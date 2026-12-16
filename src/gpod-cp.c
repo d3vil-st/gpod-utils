@@ -305,10 +305,11 @@ static bool  _track_exists(const Itdb_Track* track_, const struct gpod_track_fs_
 
 
 /* -G: waveforms go into the iPod's WaveformDB (gpod-wavedb.h), keyed by the
- * tracks' dbids.  Those of tracks copied since the last iTunesDB write wait
- * for the write that commits their track (a failed write deletes the copies,
- * so they get none); then the WaveformDB is written.  Open with -G, or when
- * the iPod has one (a replaced track's entry goes).
+ * tracks' dbids, for music tracks only (gpod_wave_music()).  Those of tracks
+ * copied since the last iTunesDB write wait for the write that commits their
+ * track (a failed write deletes the copies, so they get none); then the whole
+ * WaveformDB is written again.  Open with -G, or when the iPod has one (a
+ * replaced track's entry goes).
  */
 static struct gpod_wave_stats  wave_stats = { 0 };
 static struct gpod_wavedb*  wavedb = NULL;
@@ -360,13 +361,13 @@ static void  _wave_pending_drop(const Itdb_Track* track_)
     }
 }
 
-// a track's entry, unless it has one: one there is never replaced
+// a music track's entry, unless it has one: one there is never replaced
 static void  _wave_put(const char* key_, const guint8* data_, size_t n_, const Itdb_Track* track_)
 {
-    if (gpod_wavedb_find(wavedb, track_->dbid)) {
+    if (!gpod_wave_music(track_->mediatype) || gpod_wavedb_find(wavedb, track_->dbid)) {
         return;
     }
-    const int  err = gpod_wavedb_put(wavedb, track_->dbid, track_->ipod_path, data_, n_);
+    const int  err = gpod_wavedb_put(wavedb, track_->dbid, data_, n_);
     if (err) {
         gpod_wave_skip(key_, &wave_stats, "write failed: %s", strerror(err));
     }
@@ -385,7 +386,7 @@ static void  _wave_commit(bool committed_)
         }
 
         char*  err = NULL;
-        if (gpod_wavedb_commit(wavedb, false, &err)) {
+        if (gpod_wavedb_commit(wavedb, &err)) {
             g_print("waveforms: cannot write the WaveformDB: %s\n", err);  // tried again at the next write
         }
         g_free(err);
@@ -429,8 +430,8 @@ static int  gpod_write_db(Itdb_iTunesDB* itdb, const char* mountpoint, GSList** 
     return ret ? 0 : -1;
 }
 
-/* -G: a new track needs a generated waveform; a duplicate only if one of the
- * copies already on the iPod has none.  Under the copy lock.
+/* -G: a new music track needs a generated waveform; a duplicate only if one
+ * of the music copies already on the iPod has none.  Under the copy lock.
  */
 static bool  _wave_generate_needed(const struct gpod_track_fs_hash* tfsh_, const Itdb_Track* track_)
 {
@@ -439,7 +440,8 @@ static bool  _wave_generate_needed(const struct gpod_track_fs_hash* tfsh_, const
         return true;
     }
     for (GSList* i=existing; i; i=i->next) {
-        if (!gpod_wavedb_find(wavedb, ((const Itdb_Track*)i->data)->dbid)) {
+        const Itdb_Track*  copy = (const Itdb_Track*)i->data;
+        if (gpod_wave_music(copy->mediatype) && !gpod_wavedb_find(wavedb, copy->dbid)) {
             return true;
         }
     }
@@ -744,7 +746,7 @@ void gpod_cp_thread(gpointer args_, gpointer pool_args_)
         }
 
         struct gpod_cp_wave  wave = { args->path, NULL, 0 };
-        if (opts.waveforms && !(track->mediatype & ITDB_MEDIATYPE_MOVIE))
+        if (opts.waveforms && gpod_wave_music(track->mediatype))
         {
             g_mutex_lock(&pargs->cp_lck);
             const bool  generate = _wave_generate_needed(pargs->tfsh, track);
@@ -955,8 +957,10 @@ void  _usage(const char* argv0_)
 	     "    -m  --tracks-media-type        <media type>             podcast|audiobook (audio/video determined automatically)\n"
 	     "    -t  --tracks-time-added        <time added>             spoof 'added' time to specified date in ISO8601\n"
 	     "    -a  --disable-artwork                                   disable sync'ing artwork from audio file to iPod\n"
-	     "    -G  --waveforms-generate                                make a seek bar waveform from the audio (its loudness) for each track,\n"
-	     "                                                            into the iPod's WaveformDB; never replaces one already there\n"
+	     "    -G  --waveforms-generate                                make a seek bar waveform from the audio (its loudness) for each music\n"
+	     "                                                            track (not podcasts, audiobooks, videos...), into the iPod's\n"
+	     "                                                            WaveformDB (iPod_Control/Waveforms/WaveformDB, v2); never\n"
+	     "                                                            replaces one already there\n"
 	     "\n"
 	     "  Encoding (forced xcode of iPod unsupported formats)\n"
 	     "    -e  --encoder                  <%s>           transcode via ffmpeg/libavcodec <%s> - default: %s\n"

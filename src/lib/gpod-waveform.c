@@ -34,6 +34,11 @@
 #define WAVE_VERSION  1
 
 
+bool  gpod_wave_music(guint32 mediatype_)
+{
+    return (mediatype_ & ITDB_MEDIATYPE_AUDIO) && !(mediatype_ & GPOD_WAVE_NOT_MUSIC);
+}
+
 void  gpod_wave_skip(const char* key_, struct gpod_wave_stats* stats_, const char* fmt_, ...)
 {
     char*  reason = NULL;
