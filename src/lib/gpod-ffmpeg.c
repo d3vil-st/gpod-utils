@@ -676,6 +676,51 @@ static bool  device_support_video(Itdb_IpodGeneration idevice_, const struct gpo
 }
 
 
+/* The track's bit rate, kb/s: of its audio, not of the whole file, which has the
+ * embedded covers too (a 320 kb/s MP3 with a big one came out as 326).
+ * A video's stays the whole file's.
+ */
+static uint32_t  audio_kbps(const AVFormatContext* ctx_, const AVStream* audio_, uint64_t file_size_)
+{
+    int64_t  covers = 0;
+    int64_t  bits;
+    bool  video = false;
+
+    for (unsigned i=0; i<ctx_->nb_streams; ++i)
+    {
+	const AVStream*  st = ctx_->streams[i];
+	if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) {
+	    covers += st->attached_pic.size;
+	}
+	else if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+	    video = true;
+	}
+    }
+
+    /* the demuxer's own, the average for a VBR mp3; vorbis has only the
+     * encoder's nominal rate there, flac and opus nothing
+     */
+    if (!video && audio_->codecpar->bit_rate > 0 && audio_->codecpar->codec_id != AV_CODEC_ID_VORBIS) {
+	return (audio_->codecpar->bit_rate + 500) / 1000;
+    }
+
+    if (ctx_->duration < AV_TIME_BASE) {
+	return ctx_->bit_rate > 0 ? ctx_->bit_rate / 1000 : 0;
+    }
+    if (video) {
+	return ctx_->bit_rate > 0
+	    ? ctx_->bit_rate / 1000
+	    : ((file_size_ * 8) / (ctx_->duration / AV_TIME_BASE)) / 1000;
+    }
+
+    /* an ogg file has its covers as base64 */
+    if (strcmp(ctx_->iformat->name, "ogg") == 0) {
+	covers = covers * 4 / 3;
+    }
+    bits = ((int64_t)file_size_ - covers) * 8;
+    return bits > 0 ? av_rescale(bits, AV_TIME_BASE, ctx_->duration) / 1000 : 0;
+}
+
 int  gpod_ff_scan(struct gpod_ff_media_info *info_, const char *file_, Itdb_IpodGeneration idevice_, char** err_)
 {
     AVFormatContext *ctx;
@@ -739,12 +784,7 @@ int  gpod_ff_scan(struct gpod_ff_media_info *info_, const char *file_, Itdb_Ipod
 	info_->audio.channels = audio_stream->codecpar->channels;
 #endif
 	info_->audio.song_length = ctx->duration / (AV_TIME_BASE / 1000); /* ms */
-	if (ctx->bit_rate > 0) {
-	    info_->audio.bitrate = ctx->bit_rate / 1000;
-	}
-	else if (ctx->duration > AV_TIME_BASE) /* guesstimate */ {
-	    info_->audio.bitrate = ((info_->file_size * 8) / (ctx->duration / AV_TIME_BASE)) / 1000;
-	}
+	info_->audio.bitrate = audio_kbps(ctx, audio_stream, info_->file_size);
     }
 
     for (i=0; i<ctx->nb_streams; ++i)
