@@ -1,3 +1,12 @@
+gpod-utils (1.7.3) UNRELEASED; urgency=medium
+
+  * Bit rate: the iTunesDB gets the audio's own, not the whole file's
+    with its embedded covers (a 320 kb/s MP3 with a big cover was stored
+    as 326 or more).  A VBR MP3 has its average, as before.  Tracks on an
+    iPod already keep theirs until they are copied again.
+
+ -- Ilya Kargapolov <d3vil.st@gmail.com>  Fri, 25 Dec 2026 18:46:34 +0100
+
 gpod-utils (1.7.2) UNRELEASED; urgency=medium
 
   * Graceful stop on SIGINT/SIGTERM/SIGHUP for gpod-cp, gpod-rm, gpod-tag,
